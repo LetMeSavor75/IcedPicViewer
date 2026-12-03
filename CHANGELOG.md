@@ -1,5 +1,15 @@
 # 更新日志
 
+## v0.25.1 (2026-12-03)
+
+**主题：FFmpeg 9.1 原生升级与依赖补丁（无应用代码改动）**
+
+- FFmpeg 原生库 BtbN `n9.0.2-27-g7e93014c5b-20261014` → `n9.1-7-gb19b76de55-20261203`（win64 lgpl-shared）；soname 六件套不变（`avutil-61` / `avcodec-63` / `avformat-63` / `avfilter-12` / `swscale-10` / `swresample-7`），`FFmpeg.AutoGen 9.0.1.1` 无需改版本即可绑定。
+- `tools/Fetch-FFmpegNatives.ps1`：资产 glob pin 到 `ffmpeg-n9.1*`，fallback 明确排除 `ffmpeg-master-*`，避免下一大版本 soname 被静默拉入。
+- `Microsoft.Windows.SDK.BuildTools` `10.0.28000.2705` → `10.0.28000.3231`；`SharpCompress` `0.50.5` → `0.50.12`。
+- 清理 `App\IcedPicViewer` 与 Release 输出中的旧 MSIX 残留（`AppX\`、`.appxrecipe`、空 `publish`，合计释放约 683.8 MB）。
+- 验证：Debug / Release 构建 0/0；Core 测试两配置均 195/195；真实视频抽帧 1920×1080 → 500×281、时长 1 s，动图 WebP 解出 16 帧且首红末蓝；`ffprobe -version` 为 `n9.1-7-gb19b76de55-20261203`，`libopenh264` 可用。
+
 ## v0.25.0 (2026-11-19)
 
 **主题：改为 unpackaged 部署，数据目录移到 exe 旁（平台迁移；移除 JumpList）**
