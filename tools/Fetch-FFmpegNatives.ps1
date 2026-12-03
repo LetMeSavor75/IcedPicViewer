@@ -21,21 +21,21 @@ $ErrorActionPreference = 'Stop'
 $dest = Join-Path $RepoRoot "src/native/ffmpeg/$Rid"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
-# Pinned to the FFmpeg 9.0 branch, Windows x64 LGPL-shared build. BtbN names
+# Pinned to the FFmpeg 9.1 branch, Windows x64 LGPL-shared build. BtbN names
 # branch assets either after the branch tip or with the commit, e.g.
-#   ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip
-#   ffmpeg-n9.0.1-52-g5a03dfa0f6-win64-lgpl-shared-9.0.zip
+#   ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
+#   ffmpeg-n9.1.1-12-gabc1234567-win64-lgpl-shared-9.1.zip
 # so the glob must stay loose around the version. Do NOT tighten this into a
 # `-latest-` name: the fallback then picks a master nightly, and master carries
 # next-major sonames that FFmpeg.AutoGen 9.0.1.1 cannot bind to.
-$assetGlob = 'ffmpeg-n9.0*win64-lgpl-shared*.zip'
+$assetGlob = 'ffmpeg-n9.1*win64-lgpl-shared*.zip'
 
 $api = 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest'
 Write-Host "Querying $api ..."
 $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'IcedPicViewer-FetchFFmpeg' }
 # Master nightlies are excluded everywhere: they are FFmpeg master (next major
 # sonames) and would break the AutoGen binding at runtime, silently.
-$candidates = @($rel.assets | Where-Object { $_.name -notlike 'ffmpeg-N-*' })
+$candidates = @($rel.assets | Where-Object { $_.name -notlike 'ffmpeg-N-*' -and $_.name -notlike 'ffmpeg-master-*' })
 $asset = $candidates | Where-Object { $_.name -like $assetGlob } | Select-Object -First 1
 if (-not $asset) {
     # Fallback: any win64 *lgpl-shared* zip, still no master nightlies.
@@ -74,7 +74,8 @@ if (-not $libDir) {
 # Soname guard against the DECLARED FFmpeg set. The expected library names are
 # read from <FFmpegExpectedSonames> in the WinUI project — the single source of
 # truth, also checked by the build's IPV002 warning. FFmpeg.AutoGen 9.0.1.1
-# binds to exactly those sonames. A mismatched set does not fail the build; it
+# binds to exactly those sonames; the FFmpeg 9.1 line keeps them. A mismatched
+# set does not fail the build; it
 # disables video thumbs at runtime, silently, so catching it here is the
 # cheapest possible fix.
 $csproj = Join-Path $RepoRoot 'src/IcedPicViewer.WinUI/IcedPicViewer.csproj'
@@ -100,7 +101,7 @@ foreach ($token in $expected) {
 }
 if ($missing.Count -gt 0) {
     throw ("FFmpeg natives do not match the declared sonames in $csproj — missing: $($missing -join ', '). " +
-           "Asset '$($asset.name)' is likely a master/nightly build; pick an n9.0 (lgpl-shared) asset from " +
+           "Asset '$($asset.name)' is likely a master/nightly build; pick an n9.1 (lgpl-shared) asset from " +
            "https://github.com/BtbN/FFmpeg-Builds/releases. Do not change the sonames without bumping " +
            "FFmpeg.AutoGen and <FFmpegExpectedSonames> in that same project.")
 }
