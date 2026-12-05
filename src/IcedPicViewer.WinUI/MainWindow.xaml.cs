@@ -1,6 +1,7 @@
 // Copyright (c) IcedPicViewer. All rights reserved.
 
 using IcedPicViewer.Core.Settings;
+using IcedPicViewer.Core.Text;
 using IcedPicViewer.Services.Interfaces;
 using IcedPicViewer.ViewModels;
 using IcedPicViewer.Views;
@@ -127,6 +128,63 @@ public sealed partial class MainWindow : Window, System.ComponentModel.INotifyPr
     private void OnPropertyChanged(string propertyName)
         => PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(propertyName));
 
+    private string? _windowContentTitle;
+    private bool _windowTitleInitialized;
+
+    /// <summary>
+    /// The page currently hosted by <see cref="RootFrame"/>. Pages consult
+    /// this before pushing a title so a queued scroll/collection callback
+    /// from a page that has just been navigated away from cannot overwrite
+    /// the new page's title.
+    /// </summary>
+    internal object? CurrentPage => RootFrame.Content;
+
+    /// <summary>
+    /// Sets the content-specific part of the window title: the gallery's
+    /// current directory / archive name, the viewer's file name, or
+    /// <see cref="UiCopy.About"/>. The build identity (version, configuration,
+    /// commit hash, build time) stays visible in the TitleBar subtitle and in
+    /// the OS window title, so screenshots and taskbar hover still identify
+    /// the running binary.
+    /// </summary>
+    public void SetWindowContentTitle(string? contentName)
+    {
+        var normalized = string.IsNullOrWhiteSpace(contentName) ? null : contentName.Trim();
+        if (_windowTitleInitialized &&
+            string.Equals(_windowContentTitle, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _windowTitleInitialized = true;
+        _windowContentTitle = normalized;
+
+        AppTitleBar.Title = normalized ?? BuildInfo.ApplicationName;
+        AppTitleBar.Subtitle = BuildInfo.DisplayVersion;
+        AppWindow.Title = normalized is null
+            ? BuildInfo.WindowTitle
+            : $"{normalized} - {BuildInfo.WindowTitle}";
+    }
+
+    /// <summary>
+    /// Short display name of a folder path (last path segment). Used as the
+    /// gallery title when no visible item supplies a more specific location.
+    /// </summary>
+    internal static string? GetFolderDisplayName(string? folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath)) return null;
+
+        try
+        {
+            return new DirectoryInfo(folderPath).Name;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceWarning($"GetFolderDisplayName failed for {folderPath}: {ex.Message}");
+            return folderPath;
+        }
+    }
+
     /// <summary>
     /// The gallery view-model (DI singleton). Exposed for x:Bind: the
     /// title-bar search box two-way binds to <c>SearchText</c>, so it
@@ -160,14 +218,12 @@ public sealed partial class MainWindow : Window, System.ComponentModel.INotifyPr
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
 
-        // Put version, build configuration, commit hash and build time in the
-        // title so the running binary is unambiguous. This matters because
-        // Debug vs Release behaves very differently for performance work, and
-        // the bin path alone does not tell you which commit or build is on
-        // screen.
-        var title = BuildInfo.WindowTitle;
-        AppTitleBar.Title = title;
-        AppWindow.Title = title;
+        // The main title is content-specific (folder / archive / file name);
+        // the build identity lives in the subtitle so the running binary
+        // remains unambiguous. Debug vs Release behaves very differently for
+        // performance work, and the bin path alone does not tell you which
+        // commit or build is on screen.
+        SetWindowContentTitle(null);
 
         // Absolute path: `dotnet run` and shell launches do not guarantee that
         // the process working directory is the exe directory.
@@ -228,18 +284,33 @@ public sealed partial class MainWindow : Window, System.ComponentModel.INotifyPr
         RootFrame.Navigated += (_, args) =>
         {
             AppTitleBar.IsBackButtonVisible = RootFrame.CanGoBack;
-            AppTitleBar.Subtitle = args.SourcePageType == typeof(AboutPage) ? IcedPicViewer.Core.Text.UiCopy.About : "";
             // The title-bar search belongs to the gallery only; the About
             // page and the viewer collapse it (their chrome has no search).
             TitleBarSearchBox.Visibility = args.SourcePageType == typeof(GalleryView)
                 ? Visibility.Visible
                 : Visibility.Collapsed;
-            // The About page is document-style chrome: opening it from the
-            // fullscreen gallery would hide the title bar (and with it the
-            // only pointer path back), so leave fullscreen first.
-            if (args.SourcePageType == typeof(AboutPage) && IsFullscreen)
+
+            if (args.SourcePageType == typeof(AboutPage))
             {
-                ToggleFullscreen();
+                SetWindowContentTitle(UiCopy.About);
+                // The About page is document-style chrome: opening it from the
+                // fullscreen gallery would hide the title bar (and with it the
+                // only pointer path back), so leave fullscreen first.
+                if (IsFullscreen)
+                {
+                    ToggleFullscreen();
+                }
+            }
+            else if (args.SourcePageType == typeof(GalleryView))
+            {
+                // The page refines this from the topmost visible tile once
+                // layout completes; the opened folder is the correct fallback
+                // while the gallery is empty or still scanning.
+                SetWindowContentTitle(GetFolderDisplayName(GalleryViewModel.FolderPath));
+            }
+            else if (args.SourcePageType == typeof(ViewerView))
+            {
+                SetWindowContentTitle(App.GetService<ViewerViewModel>().SelectedItem?.Name);
             }
         };
 

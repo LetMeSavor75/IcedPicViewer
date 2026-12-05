@@ -634,6 +634,18 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
             {
                 ApplyVideoFitMode(ViewModel.IsFitMode);
             }
+
+            // Viewer title is the current file name. Null (Close) leaves the
+            // title alone until the gallery's navigated handler restores the
+            // folder / archive name. The CurrentPage guard keeps a queued
+            // notification from a page that is already navigating away from
+            // overwriting the next page's title.
+            if (App.MainWindow is { } window &&
+                ReferenceEquals(window.CurrentPage, this) &&
+                ViewModel.SelectedItem is { } selected)
+            {
+                window.SetWindowContentTitle(selected.Name);
+            }
         }
         else if (e.PropertyName == nameof(ViewerViewModel.HasPrevious) ||
                  e.PropertyName == nameof(ViewerViewModel.HasNext))
@@ -1048,6 +1060,10 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
         base.OnNavigatedTo(e);
         // 键盘快捷键统一由 MainWindow 的 WH_KEYBOARD thread-scope hook 处理,
         // 不依赖焦点,无需在 Page 进入时手动 Focus。
+        if (ViewModel.SelectedItem is { } selected)
+        {
+            App.MainWindow?.SetWindowContentTitle(selected.Name);
+        }
     }
 
     private void UpdateMinimapDeferred()

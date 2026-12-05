@@ -1,5 +1,6 @@
 // Copyright (c) IcedPicViewer. All rights reserved.
 
+using System.Diagnostics;
 using System.IO;
 using CommunityToolkit.Mvvm.ComponentModel;
 using IcedPicViewer.Core.Text;
@@ -161,6 +162,37 @@ public abstract partial class MediaItem : ObservableObject, IMediaEntry
             }
             var dir = Path.GetDirectoryName(Media.Path);
             return string.IsNullOrEmpty(dir) ? "" : dir;
+        }
+    }
+
+    /// <summary>
+    /// Short "where is this" label for the window title: the archive's file
+    /// name for an archive entry, otherwise the containing directory's name
+    /// (not its full path). Empty when the directory cannot be resolved.
+    /// </summary>
+    public string LocationName
+    {
+        get
+        {
+            if (Media.IsInArchive)
+            {
+                return Path.GetFileName(Media.Path);
+            }
+
+            var dir = Path.GetDirectoryName(Media.Path);
+            if (string.IsNullOrEmpty(dir)) return "";
+
+            try
+            {
+                return new DirectoryInfo(dir).Name;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // Badly formed path from a scanner edge case: fall back to
+                // the raw directory string rather than hiding the location.
+                Trace.TraceWarning($"MediaItem.LocationName failed for {dir}: {ex.Message}");
+                return dir;
+            }
         }
     }
 

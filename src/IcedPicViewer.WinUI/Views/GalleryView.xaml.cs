@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -23,6 +24,8 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
     // 采用 debounce 机制避免快速滚动时频繁触发（符合性能要求）
     private DispatcherQueueTimer? _loadMoreDebounceTimer;
     private bool _isAutoLoadingMore;
+    private DispatcherQueueTimer? _windowTitleDebounceTimer;
+    private const int WindowTitleDebounceMs = 150;
     // Preload zone. 1000 px is wide enough that a 200-item page (~ one
     // viewport's worth on a 1080p window with default card width) finishes
     // loading BEFORE the user actually reaches the bottom — they see
@@ -119,6 +122,15 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
         _loadMoreDebounceTimer.Interval = TimeSpan.FromMilliseconds(LoadMoreDebounceMs);
         _loadMoreDebounceTimer.IsRepeating = false;
         _loadMoreDebounceTimer.Tick += OnLoadMoreDebounceTimerTick;
+
+        // Window title follows the topmost visible tile's directory / archive.
+        // Debounced so a scan burst or a filter rebuild doesn't walk the
+        // masonry once per added item.
+        _windowTitleDebounceTimer = dq.CreateTimer();
+        _windowTitleDebounceTimer.Interval = TimeSpan.FromMilliseconds(WindowTitleDebounceMs);
+        _windowTitleDebounceTimer.IsRepeating = false;
+        _windowTitleDebounceTimer.Tick += OnWindowTitleDebounceTimerTick;
+        ViewModel.Items.CollectionChanged += OnGalleryItemsChanged;
 
         // Floating chrome: subscribe to MainWindow.IsFullscreen so the
         // header + status bar flip to hidden when the window enters
@@ -322,6 +334,7 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
         {
             MainScrollViewer.UpdateLayout();
             ScrollToGalleryItem(index);
+            UpdateWindowTitleFromViewport();
         });
     }
 
@@ -346,6 +359,7 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
     private void OnMainScrollViewerSizeChanged(object sender, SizeChangedEventArgs e)
     {
         ApplyThumbnailCardWidth(e.NewSize.Width);
+        ScheduleWindowTitleUpdate();
     }
 
     /// <summary>
@@ -522,6 +536,15 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
         else if (e.PropertyName == nameof(GalleryViewModel.LoadingState))
         {
             UpdateTaskbarProgress();
+            ScheduleWindowTitleUpdate();
+        }
+        else if (e.PropertyName is nameof(GalleryViewModel.FolderPath)
+                 or nameof(GalleryViewModel.Filter)
+                 or nameof(GalleryViewModel.SortKey)
+                 or nameof(GalleryViewModel.SortDescending)
+                 or nameof(GalleryViewModel.SearchText))
+        {
+            ScheduleWindowTitleUpdate();
         }
     }
 
@@ -855,6 +878,14 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
 
     private void OnMainScrollViewerViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
+        // The title follows the new topmost tile only after the scroll
+        // settles; doing it for every intermediate tick would walk the
+        // masonry at pointer-move frequency.
+        if (!e.IsIntermediate)
+        {
+            UpdateWindowTitleFromViewport();
+        }
+
         if (!ViewModel.CanLoadMore || ViewModel.IsLoadingMore || _isAutoLoadingMore)
             return;
 
@@ -887,6 +918,73 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
         }
     }
 
+    private void OnGalleryItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        => ScheduleWindowTitleUpdate();
+
+    private void ScheduleWindowTitleUpdate()
+    {
+        var timer = _windowTitleDebounceTimer;
+        if (timer is null) return;
+
+        timer.Stop();
+        timer.Start();
+    }
+
+    private void OnWindowTitleDebounceTimerTick(DispatcherQueueTimer sender, object args)
+        => UpdateWindowTitleFromViewport();
+
+    /// <summary>
+    /// Window title in gallery mode: the directory or archive name of the
+    /// topmost visible tile. Falls back to the opened folder while the
+    /// gallery is empty or before layout has produced item positions.
+    /// </summary>
+    private void UpdateWindowTitleFromViewport()
+    {
+        var window = App.MainWindow;
+        // A queued scroll/timer callback from the outgoing gallery page must
+        // not overwrite the viewer's file-name title.
+        if (window is null || !ReferenceEquals(window.CurrentPage, this)) return;
+
+        var location = GetFirstVisibleItemLocationName()
+            ?? MainWindow.GetFolderDisplayName(ViewModel.FolderPath);
+        window.SetWindowContentTitle(location);
+    }
+
+    private string? GetFirstVisibleItemLocationName()
+    {
+        if (ViewModel.Items.Count == 0) return null;
+        if (MainScrollViewer.ViewportHeight <= 0) return null;
+
+        var panel = _masonryPanel ?? FindMasonryPanel(MainScrollViewer);
+        if (panel is null) return null;
+
+        var offset = MainScrollViewer.VerticalOffset;
+        var viewport = MainScrollViewer.ViewportHeight;
+        var bestTop = double.MaxValue;
+        string? bestName = null;
+
+        for (var i = 0; i < ViewModel.Items.Count; i++)
+        {
+            if (MainItemsControl.ContainerFromIndex(i) is not FrameworkElement container) continue;
+
+            var height = container.ActualHeight;
+            if (height <= 0) continue;
+
+            var top = panel.GetItemYPosition(i) - offset;
+            if (top >= viewport) continue;   // starts below the viewport
+            if (top + height <= 0) continue; // ends above the viewport
+            if (top >= bestTop) continue;
+
+            var name = ViewModel.Items[i].LocationName;
+            if (string.IsNullOrEmpty(name)) continue;
+
+            bestTop = top;
+            bestName = name;
+        }
+
+        return bestName;
+    }
+
     /// <summary>
     /// 页面卸载时清理事件订阅和定时器，避免内存泄漏。
     /// </summary>
@@ -902,6 +1000,15 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
             _loadMoreDebounceTimer.Tick -= OnLoadMoreDebounceTimerTick;
             _loadMoreDebounceTimer.Stop();
             _loadMoreDebounceTimer = null;
+        }
+
+        ViewModel.Items.CollectionChanged -= OnGalleryItemsChanged;
+
+        if (_windowTitleDebounceTimer != null)
+        {
+            _windowTitleDebounceTimer.Tick -= OnWindowTitleDebounceTimerTick;
+            _windowTitleDebounceTimer.Stop();
+            _windowTitleDebounceTimer = null;
         }
 
         StopChromeHideTimer();
