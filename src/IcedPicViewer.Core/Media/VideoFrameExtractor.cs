@@ -158,8 +158,19 @@ public static class VideoFrameExtractor
             ThumbnailTimings.Add(ThumbnailPhase.SourceOpen, Stopwatch.GetTimestamp() - openStarted);
             var decodeStarted = Stopwatch.GetTimestamp();
 
+            // Non-video packets must not consume the decode budget. MOV files
+            // can store a whole ~1-second audio chunk before the video keyframe
+            // at the seek point (V.MOV 2026-12: 43 audio packets arrived first,
+            // the video packet was #45). The previous 32-packet cap counted
+            // those audio packets and gave up before seeing a single video
+            // packet, so the thumbnail was always null. Cap total reads (a
+            // corrupt file must not spin) and video packets separately; after a
+            // BACKWARD seek the first video packet is normally the keyframe.
+            const int MaxPacketsRead = 4096;
+            const int MaxVideoPackets = 300;
             bool gotFrame = false;
-            for (int i = 0; i < 32 && !gotFrame; i++)
+            var videoPackets = 0;
+            for (int i = 0; i < MaxPacketsRead && !gotFrame && videoPackets < MaxVideoPackets; i++)
             {
                 if (ct.IsCancellationRequested) return null;
                 var decodeRc = ffmpeg.av_read_frame(fmtCtx, packet);
@@ -169,6 +180,7 @@ public static class VideoFrameExtractor
                     ffmpeg.av_packet_unref(packet);
                     continue;
                 }
+                videoPackets++;
                 decodeRc = ffmpeg.avcodec_send_packet(codecCtx, packet);
                 ffmpeg.av_packet_unref(packet);
                 if (decodeRc < 0) break;

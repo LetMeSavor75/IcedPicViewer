@@ -536,12 +536,10 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
                 // tag (avc1 / mp4a / ...).
                 outStream->codecpar->codec_tag = 0;
 
-                // Copy the input stream timebase to the output so
-                // av_interleaved_write_frame's timestamp conversion
-                // preserves the original A/V sync. Without this the
-                // MP4 muxer uses its default timescale (e.g. 1/90000)
-                // which can drift from the media's timing, especially
-                // for VFR content or files with non-standard timebases.
+                // Seed the output timebase from the input. This is only a
+                // hint: avformat_write_header may replace it with the muxer's
+                // choice (1/600 in, 1/19200 out for V.MOV 2026-12), which is
+                // why every packet is rescaled after the header below.
                 outStream->time_base = inStream->time_base;
             }
 
@@ -599,6 +597,18 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
                     // we have.
                     break;
                 }
+
+                // av_read_frame gives timestamps in the input stream's
+                // time_base, but the muxer expects the output stream's — and
+                // avformat_write_header above may have changed that (this
+                // MOV's video went 1/600 -> 1/19200). Rescaling only the
+                // container without touching packet timestamps made an 84.8 s
+                // video report as 2.65 s: MediaPlayer raced through it and
+                // froze while audio kept playing. av_interleaved_write_frame
+                // does NOT rescale for us.
+                var inStream = inFmt->streams[packet->stream_index];
+                var outStream = outFmt->streams[packet->stream_index];
+                ffmpeg.av_packet_rescale_ts(packet, inStream->time_base, outStream->time_base);
 
                 ret = ffmpeg.av_interleaved_write_frame(outFmt, packet);
                 ffmpeg.av_packet_unref(packet);
