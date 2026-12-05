@@ -138,6 +138,7 @@ FFmpeg 拉取产物在 `src/native/ffmpeg/win-x64/`（**不进 git**）。
 
 当前版本以仓库根 `Directory.Build.props` 的 `<Version>` 为准（解决方案级单一来源，全工程继承）；完整历史见 `CHANGELOG.md`。
 
+- **v0.26.0** - 新增瀑布流 / 查看器「另存为...」；修复 MOV 快进后停播与视频封面缺失（详见 `CHANGELOG.md`）
 - **v0.25.1** - FFmpeg 9.1 原生升级、BuildTools / SharpCompress 补丁；视频抽帧与动图 WebP 真机回归通过（详见 `CHANGELOG.md`）
 - **v0.25.0** - 改为 unpackaged 部署，数据目录移到 exe 旁（首次启动迁移旧设置）、WASDK 2.7.0、移除 JumpList（详见 `CHANGELOG.md`）
 - **v0.24.2** - 依赖对齐 .NET 11 GA 与 WASDK 2.6.5（无代码改动；本机源码运行）（详见 `CHANGELOG.md`）
