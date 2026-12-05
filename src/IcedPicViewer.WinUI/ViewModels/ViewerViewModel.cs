@@ -1622,6 +1622,13 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private async Task SaveAsAsync()
+    {
+        if (SelectedItem == null) return;
+        await _galleryViewModel.SaveItemAsAsync(SelectedItem);
+    }
+
+    [RelayCommand]
     private async Task DeleteAsync()
     {
         if (SelectedItem == null) return;

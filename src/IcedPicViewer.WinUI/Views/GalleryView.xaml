@@ -131,6 +131,7 @@
                         <Button.ContextFlyout>
                             <MenuFlyout>
                                 <MenuFlyoutItem Text="{x:Bind core:UiCopy.RevealInFolder}" Click="OpenFileLocation_Click"/>
+                                <MenuFlyoutItem Text="{x:Bind core:UiCopy.SaveAs}" Click="SaveAsMenuItem_Click"/>
                                 <MenuFlyoutItem Text="{x:Bind core:UiCopy.Delete}" Click="DeleteMenuItem_Click"/>
                             </MenuFlyout>
                         </Button.ContextFlyout>

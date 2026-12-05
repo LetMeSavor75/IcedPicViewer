@@ -22,6 +22,7 @@
         <Grid.ContextFlyout>
             <MenuFlyout>
                 <MenuFlyoutItem Text="{x:Bind core:UiCopy.RevealInFolder}" Click="OpenFileLocation_Click"/>
+                <MenuFlyoutItem Text="{x:Bind core:UiCopy.SaveAs}" Command="{x:Bind ViewModel.SaveAsCommand}"/>
                 <MenuFlyoutItem Text="{x:Bind core:UiCopy.Delete}" Command="{x:Bind ViewModel.DeleteCommand}"/>
             </MenuFlyout>
         </Grid.ContextFlyout>
@@ -232,6 +233,10 @@
                 </AppBarButton.Icon>
             </AppBarButton>
             <CommandBar.SecondaryCommands>
+                <AppBarButton Icon="Save"
+                              Label="{x:Bind core:UiCopy.SaveAs}"
+                              Command="{x:Bind ViewModel.SaveAsCommand}"
+                              ToolTipService.ToolTip="{x:Bind core:UiCopy.SaveAs}"/>
                 <AppBarButton Icon="OpenFile"
                               Label="{x:Bind core:UiCopy.RevealInFolder}"
                               Click="OpenFileLocation_Click"

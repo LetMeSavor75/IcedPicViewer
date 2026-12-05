@@ -27,6 +27,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     private readonly IVideoMetadataService _videoMetadataService;
     private readonly IFolderPickerService _folderPicker;
     private readonly IFilePickerService _filePicker;
+    private readonly IFileSavePickerService _savePicker;
     private readonly IDialogService _dialogService;
     private readonly ISettingsService _settingsService;
     private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
@@ -421,6 +422,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         IVideoMetadataService videoMetadataService,
         IFolderPickerService folderPicker,
         IFilePickerService filePicker,
+        IFileSavePickerService savePicker,
         IDialogService dialogService,
         ISettingsService settingsService)
     {
@@ -429,6 +431,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         _videoMetadataService = videoMetadataService;
         _folderPicker = folderPicker;
         _filePicker = filePicker;
+        _savePicker = savePicker;
         _dialogService = dialogService;
         _settingsService = settingsService;
 
@@ -761,6 +764,42 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         }
 
         RemoveItem(item);
+    }
+
+    /// <summary>
+    /// "另存为…": asks for a destination with the system save picker, then
+    /// copies the original bytes there. Works for loose files and archive
+    /// entries alike (the entry is extracted; the archive is never rewritten).
+    /// </summary>
+    public async Task SaveItemAsAsync(MediaItem item)
+    {
+        if (item is null) return;
+
+        var media = item.Media;
+        var destinationPath = await _savePicker.PickSavePathAsync(
+            UiCopy.SaveAsTitle,
+            item.Name,
+            Path.GetDirectoryName(media.Path),
+            Path.GetExtension(item.Name),
+            UiCopy.Save);
+
+        if (string.IsNullOrEmpty(destinationPath)) return;
+
+        StatusText = GalleryStatusFormatter.FormatSaving(item.Name);
+        try
+        {
+            await MediaSaver.SaveAsAsync(media, destinationPath);
+            StatusText = GalleryStatusFormatter.FormatSaved(destinationPath);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"SaveItemAsAsync error: {ex}");
+            StatusText = GalleryStatusFormatter.FormatSaveFailed(ex.Message);
+            await _dialogService.ShowInfoAsync(
+                UiCopy.SaveAsFailedTitle,
+                UiCopy.SaveAsFailedMessage(item.Name, ex.Message),
+                closeButtonText: UiCopy.Ok);
+        }
     }
 
     public async Task LoadDirectoryAsync(string path, CancellationToken ct = default)

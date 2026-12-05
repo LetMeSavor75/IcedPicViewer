@@ -16,7 +16,7 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
     private readonly INavigationService _navigationService;
     private readonly ITaskbarProgressService _taskbarProgress;
 
-    private MediaItem? _selectedItemForDelete;
+    private MediaItem? _contextItem;
     private int _isNavigatingToViewer;
 
     // 用于实现"滚动到底部自动加载更多"
@@ -741,7 +741,7 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
     {
         if (sender is FrameworkElement element && element.DataContext is MediaItem item)
         {
-            _selectedItemForDelete = item;
+            _contextItem = item;
         }
     }
 
@@ -770,19 +770,29 @@ public sealed partial class GalleryView : Page, System.ComponentModel.INotifyPro
 
     private async void DeleteMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedItemForDelete == null) return;
+        if (_contextItem == null) return;
 
-        var item = _selectedItemForDelete;
-        _selectedItemForDelete = null;
+        var item = _contextItem;
+        _contextItem = null;
 
         await ViewModel.DeleteItemAsync(item);
     }
 
+    private async void SaveAsMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (_contextItem == null) return;
+
+        var item = _contextItem;
+        _contextItem = null;
+
+        await ViewModel.SaveItemAsAsync(item);
+    }
+
     private void OpenFileLocation_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedItemForDelete == null) return;
+        if (_contextItem == null) return;
 
-        var source = _selectedItemForDelete.Media;
+        var source = _contextItem.Media;
         // For archive entries we can't select the entry itself (Explorer
         // doesn't understand zip/rar/7z contents), so highlight the
         // containing archive file instead. The user immediately sees

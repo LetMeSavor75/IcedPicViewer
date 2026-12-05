@@ -117,6 +117,15 @@ public static class GalleryStatusFormatter
     public static string FormatDeleteFailed(string error)
         => $"删除失败：{error}";
 
+    public static string FormatSaving(string name)
+        => $"正在另存为：{name}…";
+
+    public static string FormatSaved(string path)
+        => $"已保存：{path}";
+
+    public static string FormatSaveFailed(string error)
+        => $"另存为失败：{error}";
+
     public static string FormatDeleted(string name, bool movedToTrash)
         => movedToTrash ? $"已移至回收站：{name}" : $"已删除：{name}";
 

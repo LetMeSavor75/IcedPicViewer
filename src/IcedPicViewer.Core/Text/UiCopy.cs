@@ -15,6 +15,11 @@ public static class UiCopy
     public const string Cancel = "取消";
     public const string GotIt = "知道了";
     public const string Delete = "删除";
+    public const string Save = "保存";
+    public const string SaveAs = "另存为...";
+    public const string SaveAsTitle = "另存为";
+    public const string SaveAsFileType = "当前格式";
+    public const string SaveAsFailedTitle = "无法另存为";
     public const string ClearCache = "清理缓存";
     public const string ClearCacheTitle = "清理缩略图缓存";
     public const string CacheStatsUnavailable = "（无法读取缓存统计）";
@@ -120,6 +125,9 @@ public static class UiCopy
 
     public static string PermanentDeleteConfirm(string itemName)
         => $"确定要永久删除 \"{itemName}\" 吗？此操作无法撤销。";
+
+    public static string SaveAsFailedMessage(string itemName, string error)
+        => $"保存 \"{itemName}\" 失败。\n\n{error}";
 
     public static string NetworkPermanentDeleteConfirm(string path)
         => $"网络路径文件将永久删除，无法进回收站：\n{path}\n\n确定删除？";

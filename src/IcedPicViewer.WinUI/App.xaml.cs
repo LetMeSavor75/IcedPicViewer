@@ -209,6 +209,9 @@ public partial class App : Application
 
         // Single-file picker (gallery "打开文件").
         services.AddTransient<IFilePickerService, FilePickerService>();
+
+        // Save-as destination picker (gallery / viewer "另存为...").
+        services.AddTransient<IFileSavePickerService, FileSavePickerService>();
         services.AddSingleton<ITaskbarProgressService, TaskbarProgressService>();
 
         // Modal dialogs (ContentDialog). Singleton — stateless, just

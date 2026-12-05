@@ -71,6 +71,18 @@ public sealed class GalleryStatusFormatterTests
             GalleryStatusFormatter.FormatErrorSuffix(1, "bad.zip", "corrupt"));
 
     [Fact]
+    public void FormatSaving_UsesSourceName()
+        => Assert.Equal("正在另存为：a.jpg…", GalleryStatusFormatter.FormatSaving("a.jpg"));
+
+    [Fact]
+    public void FormatSaved_UsesDestinationPath()
+        => Assert.Equal(@"已保存：C:\out\a.jpg", GalleryStatusFormatter.FormatSaved(@"C:\out\a.jpg"));
+
+    [Fact]
+    public void FormatSaveFailed_UsesError()
+        => Assert.Equal("另存为失败：disk full", GalleryStatusFormatter.FormatSaveFailed("disk full"));
+
+    [Fact]
     public void FormatSlideshowActive_WithFlags()
         => Assert.Equal(
             "幻灯片 每 5 秒 · 循环 · 随机",
