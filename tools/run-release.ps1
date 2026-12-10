@@ -1,14 +1,14 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Build IcedPicViewer in Release, deploy it to <SavorBox>\App\IcedPicViewer,
+    Build IcedPicViewer in Release, deploy it to %USERPROFILE%\App\IcedPicViewer,
     create/update the Start Menu shortcut, and launch it.
 
 .DESCRIPTION
-    Same pipeline as SavorReader's run-release.ps1:
+    Pipeline:
       1. dotnet build -c Release -p:Platform=x64 --no-incremental
       2. copy src\IcedPicViewer.WinUI\bin\x64\Release\<tfm>\win-x64 to
-         <SavorBox>\App\IcedPicViewer, preserving the user's Data folder
+         %USERPROFILE%\App\IcedPicViewer, preserving the user's Data folder
       3. create/update %APPDATA%\Microsoft\Windows\Start Menu\Programs\IcedPicViewer.lnk
       4. start the deployed exe
 
@@ -33,11 +33,10 @@ $project = Join-Path $root 'src\IcedPicViewer.WinUI\IcedPicViewer.csproj'
 $tfm = 'net11.0-windows10.0.26100.0'
 $rid = 'win-x64'
 $output = Join-Path $root "src\IcedPicViewer.WinUI\bin\x64\Release\$tfm\$rid"
-# Repo lives at <SavorBox>\Src\IcedPicViewer; keep releases beside the other
-# SavorBox apps (<SavorBox>\App\<app>) and derive the root instead of hardcoding
-# a user path.
-$savorBoxRoot = Split-Path -Parent (Split-Path -Parent $root)
-$destination = Join-Path $savorBoxRoot 'App\IcedPicViewer'
+# Per-user deployment, the same place the other apps live under the profile.
+# Do not derive this from the repo location: the target is the current
+# user's App directory, not a sibling of wherever the repo happens to sit.
+$destination = Join-Path $env:USERPROFILE 'App\IcedPicViewer'
 $running = Get-Process -Name IcedPicViewer -ErrorAction SilentlyContinue
 
 if ($running) {
