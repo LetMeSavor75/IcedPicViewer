@@ -50,7 +50,7 @@ public sealed class VlcImageSurface : UserControl, IDisposable
     private int _width;
     private int _height;
     private int _pitch;
-    private bool _callbacksSet;
+    private MediaPlayer? _callbacksPlayer;
     private bool _disposed;
     private readonly object _frameLock = new();
 
@@ -90,12 +90,12 @@ public sealed class VlcImageSurface : UserControl, IDisposable
 
     private void AttachCallbacks()
     {
-        if (_player is null || _callbacksSet) return;
+        if (_player is null || ReferenceEquals(_callbacksPlayer, _player)) return;
         try
         {
             _player.SetVideoFormatCallbacks(VideoFormat, Cleanup);
             _player.SetVideoCallbacks(Lock, null, Display);
-            _callbacksSet = true;
+            _callbacksPlayer = _player;
         }
         catch (Exception ex)
         {
@@ -105,18 +105,13 @@ public sealed class VlcImageSurface : UserControl, IDisposable
 
     private void DetachCallbacks()
     {
-        if (_player is null || !_callbacksSet) return;
-        try
-        {
-            _player.SetVideoCallbacks(null!, null, null);
-            _player.SetVideoFormatCallbacks(null!, null);
-        }
-        catch (Exception ex)
-        {
-            Trace.TraceError($"VlcImageSurface.DetachCallbacks: {ex.Message}");
-        }
-        _callbacksSet = false;
-        FreeBuffer();
+        // Do not call back into libvlc from the UI thread here: the service
+        // stops the player asynchronously on a worker, and SetVideo*Callbacks
+        // may wait for the vout/decoder threads. Keeping the callbacks and the
+        // pinned frame buffer alive until VLC's Cleanup callback (or the next
+        // playback's VideoFormat) avoids both the UI stall and a use-after-free
+        // on the pinned buffer while the old player is still winding down.
+        _player = null;
     }
 
     private uint VideoFormat(ref IntPtr opaque, IntPtr chroma, ref uint width, ref uint height, ref uint pitches, ref uint lines)
@@ -193,74 +188,97 @@ public sealed class VlcImageSurface : UserControl, IDisposable
             generation = _formatGeneration;
         }
 
-        _dispatcher.TryEnqueue(() => DrainLatestFrame(generation));
+        _dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => DrainLatestFrame(generation));
     }
 
     /// <summary>
-    /// UI thread: writes the newest snapshot into the WriteableBitmap, then
-    /// loops if another frame arrived while this one was being uploaded.
+    /// UI thread: writes one newest snapshot into the WriteableBitmap. If
+    /// another frame arrived while uploading, re-queues one callback instead of
+    /// tight-looping inside a single dispatcher item — that keeps input/render
+    /// messages flowing even when the machine cannot keep up with the video.
     /// </summary>
     private void DrainLatestFrame(int generation)
     {
-        while (!_disposed)
+        if (_disposed) return;
+
+        byte[] snapshot;
+        int w, h, pitch;
+        lock (_frameLock)
         {
-            byte[] snapshot;
-            int w, h, pitch;
+            if (generation != _formatGeneration)
+            {
+                // A newer format already reset _uiUpdateQueued; do not
+                // touch it here or we could clear the new generation's
+                // queued flag.
+                return;
+            }
+            var latest = _latestSnapshot;
+            if (latest is null)
+            {
+                _uiUpdateQueued = false;
+                return;
+            }
+            snapshot = latest;
+            _latestSnapshot = null;
+            w = _snapshotWidth;
+            h = _snapshotHeight;
+            pitch = _snapshotPitch;
+        }
+
+        try
+        {
+            if (_bitmap is null || _bitmap.PixelWidth != w || _bitmap.PixelHeight != h)
+            {
+                _bitmap = new WriteableBitmap(w, h);
+                _image.Source = _bitmap;
+            }
+
+            using (var stream = _bitmap.PixelBuffer.AsStream())
+            {
+                if (pitch == w * 4)
+                {
+                    stream.Write(snapshot, 0, Math.Min(snapshot.Length, pitch * h));
+                }
+                else
+                {
+                    for (var y = 0; y < h; y++)
+                        stream.Write(snapshot, y * pitch, w * 4);
+                }
+            }
+
+            _bitmap.Invalidate();
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"VlcImageSurface.Display: {ex.Message}");
+        }
+        finally
+        {
             lock (_frameLock)
             {
-                if (generation != _formatGeneration)
-                {
-                    // A newer format already reset _uiUpdateQueued; do not
-                    // touch it here or we could clear the new generation's
-                    // queued flag.
-                    return;
-                }
-                var latest = _latestSnapshot;
-                if (latest is null)
-                {
-                    _uiUpdateQueued = false;
-                    return;
-                }
-                snapshot = latest;
-                _latestSnapshot = null;
-                w = _snapshotWidth;
-                h = _snapshotHeight;
-                pitch = _snapshotPitch;
+                _bufferPool.Push(snapshot);
             }
+        }
 
-            try
+        bool more;
+        lock (_frameLock)
+        {
+            if (generation != _formatGeneration)
             {
-                if (_bitmap is null || _bitmap.PixelWidth != w || _bitmap.PixelHeight != h)
-                {
-                    _bitmap = new WriteableBitmap(w, h);
-                    _image.Source = _bitmap;
-                }
-
-                using (var stream = _bitmap.PixelBuffer.AsStream())
-                {
-                    if (pitch == w * 4)
-                    {
-                        stream.Write(snapshot, 0, Math.Min(snapshot.Length, pitch * h));
-                    }
-                    else
-                    {
-                        for (var y = 0; y < h; y++)
-                            stream.Write(snapshot, y * pitch, w * 4);
-                    }
-                }
-
-                _bitmap.Invalidate();
+                return;
             }
-            catch (Exception ex)
+            more = _latestSnapshot is not null;
+            if (!more)
             {
-                Trace.TraceError($"VlcImageSurface.Display: {ex.Message}");
+                _uiUpdateQueued = false;
             }
-            finally
+        }
+
+        if (more && !_dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => DrainLatestFrame(generation)))
+        {
+            lock (_frameLock)
             {
-                lock (_frameLock)
-                {
-                    _bufferPool.Push(snapshot);
-                }
+                if (generation == _formatGeneration) _uiUpdateQueued = false;
             }
         }
     }
@@ -289,6 +307,7 @@ public sealed class VlcImageSurface : UserControl, IDisposable
         if (_disposed) return;
         _disposed = true;
         DetachCallbacks();
+        _callbacksPlayer = null;
         FreeBuffer();
         _image.Source = null;
         _bitmap = null;

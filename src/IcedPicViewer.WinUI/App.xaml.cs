@@ -261,6 +261,12 @@ public partial class App : Application
         // instance is otherwise unused here.
         _ = GetService<IVideoMetadataService>();
 
+        // Construct the viewer singleton now (on the UI thread so its
+        // DispatcherQueue is the UI one). Its VlcPlaybackService starts
+        // warming LibVLC on a worker thread, so the first VP9/WebM play does
+        // not freeze the window while native LibVLC initializes.
+        _ = GetService<ViewerViewModel>();
+
         // Probe the installed WIC codecs and warn if HEIC / AVIF are
         // not registered. IcedPicViewer's SupportedExtensions list
         // includes both formats, but BitmapDecoder.CreateAsync

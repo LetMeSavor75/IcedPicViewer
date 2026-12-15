@@ -1179,7 +1179,20 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
     private async Task PlayWithVlcAsync(VideoItem video, int generation, CancellationToken ct)
     {
-        _vlc.EnsureInitialized();
+        // Warm-up may still be loading LibVLC native code on its worker;
+        // wait asynchronously so the UI stays responsive (progress ring shown).
+        try
+        {
+            await Task.Run(() => _vlc.EnsureInitialized(), ct).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (generation != _playGeneration || ct.IsCancellationRequested || !ReferenceEquals(SelectedItem, video))
+        {
+            return;
+        }
         if (!_vlc.IsAvailable)
         {
             throw new InvalidOperationException(UiCopy.LibVlcUnavailable);
@@ -1196,10 +1209,22 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (!_vlc.LoadPath(path))
+        if (!await _vlc.LoadPathAsync(path, ct).ConfigureAwait(true))
         {
+            if (ct.IsCancellationRequested || generation != _playGeneration || !ReferenceEquals(SelectedItem, video))
+            {
+                _videoMetadataService.ReleasePlaybackFilePath(path);
+                return;
+            }
             _videoMetadataService.ReleasePlaybackFilePath(path);
             throw new InvalidOperationException(UiCopy.LibVlcOpenFailed(path));
+        }
+
+        if (generation != _playGeneration || ct.IsCancellationRequested || !ReferenceEquals(SelectedItem, video))
+        {
+            _vlc.Stop();
+            _videoMetadataService.ReleasePlaybackFilePath(path);
+            return;
         }
 
         _vlc.Volume = EffectiveVolume;
@@ -1404,7 +1429,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
         if (wasVlc)
         {
-            try { _vlc.Stop(); }
+            try { _vlc.Stop(); } // non-blocking: native stop/join runs on a worker
             catch (Exception ex)
             {
                 Trace.TraceError($"ViewerViewModel.StopAndDisposePlayer VLC: {ex.Message}");
@@ -1415,20 +1440,42 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
         if (oldPlayer is not null)
         {
-            try
+            // MediaPlayer tears down decoder/audio threads; Dispose can block
+            // for a noticeable time, so detach it (above, MediaPlayer = null
+            // lets the view call SetMediaPlayer(null) on the UI thread) and do
+            // the native teardown + temp-path release on a worker.
+            _ = Task.Run(() =>
             {
-                oldPlayer.MediaOpened -= OnMediaPlayerOpened;
-                oldPlayer.MediaFailed -= OnMediaPlayerFailed;
-                oldPlayer.VolumeChanged -= OnMediaPlayerVolumeChanged;
-                oldPlayer.IsMutedChanged -= OnMediaPlayerIsMutedChanged;
-                oldPlayer.Pause();
-                oldPlayer.Source = null;
-                oldPlayer.Dispose();
-            }
-            catch (Exception ex)
-            {
-                Trace.TraceError($"ViewerViewModel.StopAndDisposePlayer error: {ex.GetType().Name}: {ex.Message}");
-            }
+                try
+                {
+                    oldPlayer.MediaOpened -= OnMediaPlayerOpened;
+                    oldPlayer.MediaFailed -= OnMediaPlayerFailed;
+                    oldPlayer.VolumeChanged -= OnMediaPlayerVolumeChanged;
+                    oldPlayer.IsMutedChanged -= OnMediaPlayerIsMutedChanged;
+                    oldPlayer.Pause();
+                    oldPlayer.Source = null;
+                    oldPlayer.Dispose();
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Trace.TraceError($"ViewerViewModel.StopAndDisposePlayer error: {ex.GetType().Name}: {ex.Message}");
+                }
+                finally
+                {
+                    if (oldPath is not null)
+                    {
+                        try
+                        {
+                            _videoMetadataService.ReleasePlaybackFilePath(oldPath);
+                        }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        {
+                            Trace.TraceError($"ViewerViewModel.StopAndDisposePlayer: release playback path error: {ex.GetType().Name}: {ex.Message}");
+                        }
+                    }
+                }
+            });
+            return;
         }
 
         if (oldPath is not null)
@@ -1437,7 +1484,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             {
                 _videoMetadataService.ReleasePlaybackFilePath(oldPath);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Trace.TraceError($"ViewerViewModel.StopAndDisposePlayer: release playback path error: {ex.GetType().Name}: {ex.Message}");
             }
