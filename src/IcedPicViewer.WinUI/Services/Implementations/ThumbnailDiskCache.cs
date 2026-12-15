@@ -412,13 +412,20 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
 
             using var container = new MemoryStream();
             ThumbnailCacheFile.Write(container, header, payload);
-            var data = container.ToArray();
+            var length = checked((int)container.Length);
 
-            var temp = file + TempSuffix;
-            await File.WriteAllBytesAsync(temp, data).ConfigureAwait(false);
+            // Per-write temp name: two concurrent stores for the same key
+            // (e.g. visible load racing the backfill) must not share one
+            // .tmp file — the second open would hit a sharing violation.
+            var temp = $"{file}.{Guid.NewGuid():N}{TempSuffix}";
+            using (var fs = new FileStream(
+                temp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
+            {
+                await fs.WriteAsync(container.GetBuffer().AsMemory(0, length)).ConfigureAwait(false);
+            }
             File.Move(temp, file, overwrite: true);
 
-            var total = Interlocked.Add(ref _approxTotalBytes, data.Length - priorLength);
+            var total = Interlocked.Add(ref _approxTotalBytes, length - priorLength);
             if (total > _budgetBytes || Interlocked.Increment(ref _storesSinceSweep) >= SafetySweepStores)
             {
                 Interlocked.Exchange(ref _storesSinceSweep, 0);

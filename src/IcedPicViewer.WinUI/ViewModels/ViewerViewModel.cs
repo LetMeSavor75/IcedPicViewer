@@ -29,14 +29,29 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     private readonly INavigationService _navigationService;
     private readonly IDialogService _dialogService;
     private readonly ISettingsService _settingsService;
-    private const int FullImageMaxSize = 5120;
+    // Fit-mode full-image decode cap. The actual cap is derived from the
+    // window's physical size (see ComputeFitDecodeMaxSize) — decoding a
+    // 5120-edge bitmap for a 1080p window wastes 5-7x the pixels/memory.
+    private const int FitDecodeMinEdge = 2048;
+    private const int FitDecodeMaxEdge = 5120;
+    private const double FitDecodeMargin = 1.25;
+    private const int FitDecodeFallbackEdge = 2560;
+
     private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _preloadCts;
     private CancellationTokenSource? _fullResCts;
+    private CancellationTokenSource? _playCts;
+    private int _playGeneration;
     private MediaPlayer? _mediaPlayer;
     private string? _currentPlaybackPath;
     private readonly VlcPlaybackService _vlc = new();
+
+    // Items currently holding a viewer-decoded FullImage (Fit/1:1/preload).
+    // Kept to the current item + its two neighbours so flipping through a
+    // folder does not pin one 5120-edge bitmap (tens of MB) per visited item
+    // for the lifetime of the gallery session.
+    private readonly HashSet<MediaItem> _viewerCachedItems = new();
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ActualWidth))]
@@ -420,8 +435,9 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     // 2026-10-14), so the viewer plays animated WebP itself: frames are
     // decoded once through FFmpeg (MediaLoader.TryLoadAnimatedFramesAsync),
     // cached for the current item, and swapped on DisplayImage with each
-    // frame's own delay. Back-and-forth navigation to the same item reuses
-    // the decoded frames; navigating to another item stops the clock.
+    // frame's own delay. Navigating to another item drops the decoded frames
+    // entirely so a large animation is not kept alive for the rest of the
+    // viewer session (the same item reloaded reuses them).
     // ----------------------------------------------------------------
     private DispatcherQueueTimer? _webpAnimTimer;
     private IReadOnlyList<(WinImageSource Frame, int DelayMs)>? _webpFrames;
@@ -445,16 +461,24 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     /// </summary>
     private async Task StartWebpAnimationAsync(MediaItem item, CancellationToken ct)
     {
+        var name = item.Media.ArchiveEntry ?? item.Media.Path;
+        var isWebp = name.EndsWith(".webp", StringComparison.OrdinalIgnoreCase);
+
         // Same item as last time (typical back-navigation): restart the
         // clock on the cached frames without decoding again.
         if (_webpFrames is not null && ReferenceEquals(_webpFramesOwner, item))
         {
+            if (!isWebp) return;
             _webpFrameIndex = 0;
             ShowNextWebpFrame();
             return;
         }
 
-        StopWebpAnimation();
+        // Different item: drop the previous item's frames so a large
+        // animation is not kept alive after navigating away.
+        ClearWebpAnimation();
+        if (!isWebp) return;
+
         IReadOnlyList<(WinImageSource Frame, int DelayMs)>? frames;
         try
         {
@@ -626,8 +650,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
             if (result is { } loaded)
             {
-                item.FullImage = loaded.Source;
-                item.FullImageIsNative = loaded.IsNativeSize;
+                SetViewerCachedImage(item, loaded);
                 if (ReferenceEquals(SelectedItem, item))
                 {
                     DisplayImage = loaded.Source;
@@ -979,6 +1002,22 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         if (SelectedItem is not VideoItem video) return;
         if (_mediaPlayer != null || IsUsingVlc) return;
 
+        // Every play attempt owns a fresh generation + CTS. Navigation /
+        // closing bumps the generation and cancels the CTS (StopAndDisposePlayer),
+        // so an in-flight remux / metadata open / VLC extraction aborts and its
+        // continuation cannot start playback for an item the user left.
+        var generation = ++_playGeneration;
+        var oldPlayCts = _playCts;
+        _playCts = null;
+        oldPlayCts?.Cancel();
+        oldPlayCts?.Dispose();
+        var playCts = new CancellationTokenSource();
+        _playCts = playCts;
+        var ct = playCts.Token;
+        var isStale = () => generation != _playGeneration
+                            || ct.IsCancellationRequested
+                            || !ReferenceEquals(SelectedItem, video);
+
         string? playbackPath = null;
         IsVideoPreparing = true;
         ErrorMessage = null;
@@ -986,7 +1025,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         {
             if (string.IsNullOrEmpty(video.Codec))
             {
-                var meta = await _videoMetadataService.GetVideoMetadataAsync(video.Media);
+                var meta = await _videoMetadataService.GetVideoMetadataAsync(video.Media, ct);
+                if (isStale()) return;
                 if (meta is { } m)
                     video.ApplyCodec(m.VideoCodec, m.HasAudio);
             }
@@ -994,14 +1034,24 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             // Prefer LibVLC for codecs MF cannot remux/decode (VP8/WebM, …).
             if (PreferLibVlcPlayback(video))
             {
-                await PlayWithVlcAsync(video).ConfigureAwait(true);
+                await PlayWithVlcAsync(video, generation, ct).ConfigureAwait(true);
                 return;
             }
 
             // Get a file path Media Foundation can read (may remux to MP4).
-            playbackPath = await _videoMetadataService.GetPlaybackFilePathAsync(video.Media);
+            playbackPath = await _videoMetadataService.GetPlaybackFilePathAsync(video.Media, ct: ct);
+            if (isStale())
+            {
+                ReleasePlaybackPath(ref playbackPath);
+                return;
+            }
 
             var file = await StorageFile.GetFileFromPathAsync(playbackPath);
+            if (isStale())
+            {
+                ReleasePlaybackPath(ref playbackPath);
+                return;
+            }
             var source = MediaSource.CreateFromStorageFile(file);
 
             var player = new MediaPlayer();
@@ -1017,10 +1067,22 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             IsUsingVlc = false;
             IsVideoPlaying = true;
             player.Play();
+            playbackPath = null; // now owned by _currentPlaybackPath
+        }
+        catch (Exception ex) when (isStale())
+        {
+            // Navigating away / closing while preparing is not an error. The
+            // current player state belongs to StopAndDisposePlayer or a newer
+            // PlayAsync, so only release the temp path this attempt obtained.
+            if (ex is not OperationCanceledException)
+            {
+                Trace.TraceWarning($"ViewerViewModel.PlayAsync aborted for stale {video.Id}: {ex.GetType().Name}: {ex.Message}");
+            }
+            ReleasePlaybackPath(ref playbackPath);
         }
         catch (Exception ex)
         {
-            Trace.TraceError($"ViewerViewModel.PlayAsync error for {SelectedItem?.Id}: {ex.GetType().Name}: {ex.Message}");
+            Trace.TraceError($"ViewerViewModel.PlayAsync error for {video.Id}: {ex.GetType().Name}: {ex.Message}");
 
             // Remux/MF prep failed — try LibVLC on original container before giving up.
             if (ex is not OperationCanceledException && SelectedItem is VideoItem vRetry)
@@ -1034,7 +1096,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                         _currentPlaybackPath = null;
                     }
                     MediaPlayer = null;
-                    await PlayWithVlcAsync(vRetry).ConfigureAwait(true);
+                    await PlayWithVlcAsync(vRetry, generation, ct).ConfigureAwait(true);
                     return;
                 }
                 catch (Exception vlcEx)
@@ -1043,6 +1105,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                 }
             }
 
+            if (isStale()) return;
+
             MediaPlayer = null;
             IsUsingVlc = false;
             VlcPlayer = null;
@@ -1050,6 +1114,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             if (playbackPath != null)
             {
                 _videoMetadataService.ReleasePlaybackFilePath(playbackPath);
+                playbackPath = null;
                 _currentPlaybackPath = null;
             }
 
@@ -1061,8 +1126,25 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsVideoPreparing = false;
+            if (generation == _playGeneration)
+            {
+                IsVideoPreparing = false;
+            }
         }
+    }
+
+    private void ReleasePlaybackPath(ref string? path)
+    {
+        if (path is null) return;
+        try
+        {
+            _videoMetadataService.ReleasePlaybackFilePath(path);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"ViewerViewModel.ReleasePlaybackPath: {ex.Message}");
+        }
+        path = null;
     }
 
     private bool CanPlay() =>
@@ -1095,7 +1177,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         return false;
     }
 
-    private async Task PlayWithVlcAsync(VideoItem video)
+    private async Task PlayWithVlcAsync(VideoItem video, int generation, CancellationToken ct)
     {
         _vlc.EnsureInitialized();
         if (!_vlc.IsAvailable)
@@ -1105,8 +1187,14 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
         // Original container — no MP4 remux (VP8 cannot live in MP4).
         var path = await _videoMetadataService
-            .GetPlaybackFilePathAsync(video.Media, remuxIfNeeded: false, ct: CancellationToken.None)
+            .GetPlaybackFilePathAsync(video.Media, remuxIfNeeded: false, ct: ct)
             .ConfigureAwait(true);
+
+        if (generation != _playGeneration || ct.IsCancellationRequested || !ReferenceEquals(SelectedItem, video))
+        {
+            _videoMetadataService.ReleasePlaybackFilePath(path);
+            return;
+        }
 
         if (!_vlc.LoadPath(path))
         {
@@ -1296,6 +1384,14 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     /// </summary>
     private void StopAndDisposePlayer()
     {
+        // Invalidate any in-flight PlayAsync preparation (metadata open /
+        // remux / VLC extraction) before tearing down the current player.
+        _playGeneration++;
+        var playCts = _playCts;
+        _playCts = null;
+        playCts?.Cancel();
+        playCts?.Dispose();
+
         var oldPlayer = MediaPlayer;
         var oldPath = _currentPlaybackPath;
         var wasVlc = IsUsingVlc;
@@ -1615,6 +1711,10 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         _fullResCts?.Dispose();
         _fullResCts = null;
 
+        // Drop viewer-decoded full images with the viewer session so memory
+        // is returned to the gallery (items remain in Items, thumbnails stay).
+        ClearViewerCachedImages();
+
         SelectedItem = null;
         DisplayImage = null;
 
@@ -1665,7 +1765,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         // VM somehow outlived the index change.
         StopAndDisposePlayer();
         ResetLoadCts();
-        var fitTargetSize = IsFitMode ? (int?)FullImageMaxSize : null;
+        var fitTargetSize = IsFitMode ? (int?)ComputeFitDecodeMaxSize() : null;
         await LoadFullAsync(SelectedItem, fitTargetSize, _loadCts!.Token);
         SchedulePreload();
     }
@@ -1687,7 +1787,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         _galleryViewModel.LastViewedIndex = CurrentIndex;
         ItemCount = Items.Count;
 
-        var fitTargetSize = IsFitMode ? (int?)FullImageMaxSize : null;
+        var fitTargetSize = IsFitMode ? (int?)ComputeFitDecodeMaxSize() : null;
         await LoadFullAsync(item, fitTargetSize, _loadCts!.Token);
         SchedulePreload();
     }
@@ -1704,6 +1804,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         if (item.FullImage != null && ShouldReuseFullImageCache(item, targetMaxSize))
         {
             DisplayImage = item.FullImage;
+            TrimViewerCachedImages();
             await StartWebpAnimationAsync(item, ct);
             return;
         }
@@ -1720,8 +1821,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
             if (result is { } loaded)
             {
-                item.FullImage = loaded.Source;
-                item.FullImageIsNative = loaded.IsNativeSize;
+                SetViewerCachedImage(item, loaded);
                 if (ReferenceEquals(SelectedItem, item))
                 {
                     DisplayImage = loaded.Source;
@@ -1742,6 +1842,91 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>
+    /// Fit-mode decode cap derived from the current window's physical size
+    /// (longest edge × 1.25 margin, clamped to [2048, 5120]). 1:1 mode asks
+    /// for the native size (null) instead.
+    /// </summary>
+    private static int ComputeFitDecodeMaxSize()
+    {
+        try
+        {
+            if (App.MainWindow is { } window)
+            {
+                var size = window.AppWindow.Size;
+                var longest = Math.Max(size.Width, size.Height);
+                if (longest > 0)
+                {
+                    return Math.Clamp(
+                        (int)Math.Ceiling(longest * FitDecodeMargin),
+                        FitDecodeMinEdge,
+                        FitDecodeMaxEdge);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceWarning($"ViewerViewModel: window size probe failed: {ex.Message}");
+        }
+
+        return FitDecodeFallbackEdge;
+    }
+
+    private void SetViewerCachedImage(MediaItem item, FullImageLoadResult loaded)
+    {
+        item.FullImage = loaded.Source;
+        item.FullImageIsNative = loaded.IsNativeSize;
+        if (!item.IsVideo)
+        {
+            _viewerCachedItems.Add(item);
+            TrimViewerCachedImages();
+        }
+    }
+
+    /// <summary>
+    /// Keeps viewer-decoded full images only for the current item and its
+    /// immediate neighbors (the preload window). Everything else is dropped
+    /// so memory stays bounded while flipping through a folder.
+    /// </summary>
+    private void TrimViewerCachedImages()
+    {
+        if (_viewerCachedItems.Count == 0) return;
+
+        var keep = new HashSet<MediaItem>();
+        if (SelectedItem is { } current) keep.Add(current);
+        var idx = CurrentIndex;
+        if (idx >= 0 && idx < Items.Count)
+        {
+            keep.Add(Items[idx]);
+            if (idx > 0) keep.Add(Items[idx - 1]);
+            if (idx + 1 < Items.Count) keep.Add(Items[idx + 1]);
+        }
+
+        List<MediaItem>? drop = null;
+        foreach (var item in _viewerCachedItems)
+        {
+            if (!keep.Contains(item)) (drop ??= new()).Add(item);
+        }
+        if (drop is null) return;
+
+        foreach (var item in drop)
+        {
+            _viewerCachedItems.Remove(item);
+            item.FullImage = null;
+            item.FullImageIsNative = false;
+        }
+    }
+
+    private void ClearViewerCachedImages()
+    {
+        foreach (var item in _viewerCachedItems)
+        {
+            item.FullImage = null;
+            item.FullImageIsNative = false;
+        }
+        _viewerCachedItems.Clear();
+    }
+
     private static bool ShouldReuseFullImageCache(MediaItem item, int? targetMaxSize)
     {
         if (item.Media.Kind == MediaKind.Video) return true; // Videos reuse the FFmpeg-extracted poster frame (set in gallery); BitmapDecoder path does not work on video files.
@@ -1757,9 +1942,13 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     {
         if (CurrentIndex >= 0 && CurrentIndex < Items.Count)
         {
+            // Navigation boundary: stop any active video playback (this also
+            // covers the slideshow's direct CurrentIndex writes, which do not
+            // pass through NavigatePrevious/Next).
+            StopAndDisposePlayer();
             SelectedItem = Items[CurrentIndex];
             ResetLoadCts();
-            var fitTargetSize = IsFitMode ? (int?)FullImageMaxSize : null;
+            var fitTargetSize = IsFitMode ? (int?)ComputeFitDecodeMaxSize() : null;
             await LoadFullAsync(SelectedItem, fitTargetSize, _loadCts!.Token);
             SchedulePreload();
         }
@@ -1808,7 +1997,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         if (ct.IsCancellationRequested || item.FullImage != null) return;
         try
         {
-            var result = await _imageLoader.LoadFullAsync(item.Media, FullImageMaxSize, ct);
+            var result = await _imageLoader.LoadFullAsync(item.Media, ComputeFitDecodeMaxSize(), ct);
             if (!ct.IsCancellationRequested && result is { } loaded)
             {
                 // Do not overwrite a native-size decode that landed while
@@ -1818,8 +2007,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                 {
                     return;
                 }
-                item.FullImage = loaded.Source;
-                item.FullImageIsNative = loaded.IsNativeSize;
+                SetViewerCachedImage(item, loaded);
             }
         }
         catch (OperationCanceledException)
@@ -1870,6 +2058,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             try { _vlc.Dispose(); }
             catch (Exception ex) { Trace.TraceError($"ViewerViewModel.Dispose VLC: {ex.Message}"); }
             StopSlideshow();
+            ClearWebpAnimation();
+            ClearViewerCachedImages();
             // Clear the pinned error hint so the singleton doesn't
             // outlive its window with a stale message. The InfoBar
             // binding collapses as a side effect of ErrorMessage

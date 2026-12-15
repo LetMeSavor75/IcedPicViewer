@@ -214,6 +214,30 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     // concrete subtype, but the lookup is per-id, not per-type.
     private readonly Dictionary<string, MediaItem> _imageIndex = new(StringComparer.Ordinal);
 
+    // Media ids currently materialised in Items. Read by the backfill worker
+    // (thread-safe) so it skips any item the visible pipeline already owns —
+    // no duplicate decode of the same source in both pipelines.
+    private readonly ConcurrentDictionary<string, byte> _loadedItemIds = new(StringComparer.Ordinal);
+
+    // Visible thumbnail demand: >0 while any visible/loaded item is waiting
+    // for or using the thumbnail semaphore. Backfill yields while this is
+    // non-zero so the user's visible cards never queue behind background work.
+    private int _visibleThumbnailDemand;
+
+    // FileSystemWatcher batching. Watcher callbacks run on a pool thread and
+    // only append to _pendingFileChanges; a single debounced dispatcher timer
+    // drains the burst on the UI thread, collapsing duplicate Modified events
+    // and batching deletions instead of one dispatcher work item per event.
+    private const int FileChangeDebounceMs = 150;
+    private const int ModifiedSettleMs = 350;
+    private readonly object _fileChangeLock = new();
+    private readonly List<FileChangeInfo> _pendingFileChanges = new();
+    private bool _fileChangeDrainScheduled;
+    private DispatcherQueueTimer? _fileChangeTimer;
+    private DispatcherQueueTimer? _modifiedDebounceTimer;
+    private readonly HashSet<string> _pendingModifiedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _fileChangeGate = new(1, 1);
+
     // Files that the scanner encountered but could not read (e.g. a corrupt
     // .zip with a valid extension). The scanner is fire-and-forget for
     // these — we surface the count + first-failure in the status bar so the
@@ -467,6 +491,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset)
         {
             _imageIndex.Clear();
+            _loadedItemIds.Clear();
         }
 
         if (e.OldItems != null)
@@ -474,6 +499,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             foreach (MediaItem item in e.OldItems)
             {
                 _imageIndex.Remove(item.Id);
+                _loadedItemIds.TryRemove(item.Id, out _);
             }
         }
 
@@ -482,6 +508,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             foreach (MediaItem item in e.NewItems)
             {
                 _imageIndex[item.Id] = item;
+                _loadedItemIds[item.Id] = 0;
             }
         }
 
@@ -501,12 +528,14 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             if (disposing)
             {
                 _fileWatcher?.Dispose();
+                ResetFileChangeState();
                 _loadCts?.Cancel();
                 _loadCts?.Dispose();
                 StopBackfill();
                 _queryDebounceCts?.Cancel();
                 _queryDebounceCts?.Dispose();
                 _thumbnailLoadSemaphore.Dispose();
+                _fileChangeGate.Dispose();
                 Items.CollectionChanged -= OnItemsCollectionChanged;
             }
             _disposed = true;
@@ -573,6 +602,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
 
         _fileWatcher?.Dispose();
         _fileWatcher = null;
+        ResetFileChangeState();
 
         StopBackfill();
 
@@ -814,6 +844,13 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
 
         FolderPath = path;
 
+        // Drop the previous folder's watcher and any pending batched events
+        // right away — otherwise old-watcher events could leak into the new
+        // folder's session while the new scan is running.
+        _fileWatcher?.Dispose();
+        _fileWatcher = null;
+        ResetFileChangeState();
+
         // Report the previous folder's thumbnail phase timings (if any) and start
         // a fresh window, so each folder's numbers are readable on their own.
         ThumbnailTimings.LogSummaryAndReset();
@@ -1037,11 +1074,6 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         var filter = Filter;
         var search = SearchText;
         var matches = new List<MediaRef>(batch.Count);
-        foreach (var media in batch)
-        {
-            if (MatchesQuery(media, filter, search)) matches.Add(media);
-        }
-
         lock (_remainingLock)
         {
             foreach (var media in batch)
@@ -1165,36 +1197,89 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             query = query.Where(m => MediaQuery.MatchesSearch(MediaQuery.GetDisplayName(m), search));
 
         var view = query.ToList();
+        if (view.Count == 0) return view;
 
-        switch (SortKey)
+        var sortKey = SortKey;
+        var descending = SortDescending;
+
+        if (sortKey is MediaSortKey.Date or MediaSortKey.Size)
         {
-            case MediaSortKey.Name:
-                view.Sort((a, b) => SortDescending ? MediaQuery.CompareName(b, a) : MediaQuery.CompareName(a, b));
-                break;
-
-            case MediaSortKey.Extension:
-                view.Sort((a, b) => SortDescending ? MediaQuery.CompareExtension(b, a) : MediaQuery.CompareExtension(a, b));
-                break;
-
-            case MediaSortKey.Date:
-            case MediaSortKey.Size:
-                await EnsureMetadataAsync(view, ct);
-                ct.ThrowIfCancellationRequested();
-                var cache = _metadataCache;
-                var byDate = SortKey == MediaSortKey.Date;
-                view.Sort((a, b) =>
-                {
-                    var (aSize, aDate) = cache.TryGetValue(a.ToString(), out var ma) ? ma : (0L, DateTime.MinValue);
-                    var (bSize, bDate) = cache.TryGetValue(b.ToString(), out var mb) ? mb : (0L, DateTime.MinValue);
-                    var result = byDate ? aDate.CompareTo(bDate) : aSize.CompareTo(bSize);
-                    if (result == 0) result = MediaQuery.CompareName(a, b);
-                    return SortDescending ? -result : result;
-                });
-                break;
+            await EnsureMetadataAsync(view, ct);
+            ct.ThrowIfCancellationRequested();
         }
 
+        // Precompute the per-item sort keys once. The old comparators called
+        // Path.GetFileName / Path.GetExtension / MediaRef.ToString() (and, for
+        // Date/Size, a ConcurrentDictionary lookup) on every comparison — for
+        // a 10k-item folder that is ~130k comparisons' worth of allocations and
+        // hash lookups. One pass of metadata extraction keeps the sort itself
+        // allocation-free.
+        var entries = new SortEntry[view.Count];
+        var cache = _metadataCache;
+        var needMetadata = sortKey is MediaSortKey.Date or MediaSortKey.Size;
+        for (var i = 0; i < view.Count; i++)
+        {
+            var media = view[i];
+            var name = MediaQuery.GetDisplayName(media);
+            var id = media.ToString();
+            var size = 0L;
+            var dateTicks = 0L;
+            if (needMetadata && cache.TryGetValue(id, out var meta))
+            {
+                size = meta.Size;
+                dateTicks = meta.Mtime.Ticks;
+            }
+            entries[i] = new SortEntry(media, name, Path.GetExtension(name), id, size, dateTicks);
+        }
+
+        Array.Sort(entries, (x, y) =>
+        {
+            int result;
+            switch (sortKey)
+            {
+                case MediaSortKey.Extension:
+                    result = NaturalStringComparer.OrdinalIgnoreCase.Compare(x.Extension, y.Extension);
+                    if (result == 0)
+                        result = CompareByName(x.Name, x.Id, y.Name, y.Id);
+                    break;
+
+                case MediaSortKey.Date:
+                    result = x.DateTicks.CompareTo(y.DateTicks);
+                    if (result == 0)
+                        result = CompareByName(x.Name, x.Id, y.Name, y.Id);
+                    break;
+
+                case MediaSortKey.Size:
+                    result = x.Size.CompareTo(y.Size);
+                    if (result == 0)
+                        result = CompareByName(x.Name, x.Id, y.Name, y.Id);
+                    break;
+
+                default:
+                    result = CompareByName(x.Name, x.Id, y.Name, y.Id);
+                    break;
+            }
+            return descending ? -result : result;
+        });
+
+        view.Clear();
+        foreach (var entry in entries) view.Add(entry.Media);
         return view;
+
+        static int CompareByName(string aName, string aId, string bName, string bId)
+        {
+            var byName = NaturalStringComparer.OrdinalIgnoreCase.Compare(aName, bName);
+            return byName != 0 ? byName : string.CompareOrdinal(aId, bId);
+        }
     }
+
+    private readonly record struct SortEntry(
+        MediaRef Media,
+        string Name,
+        string Extension,
+        string Id,
+        long Size,
+        long DateTicks);
 
     /// <summary>Fills (size, mtime) for every media in the list into the cache.</summary>
     private async Task EnsureMetadataAsync(List<MediaRef> list, CancellationToken ct)
@@ -1255,6 +1340,9 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             // loop; if it was a transient fault, leaving the flag set would
             // permanently disable the auto-fill.
             _pageFillInFlight = false;
+            // LoadNextPageAsync leaves the transient "加载中 n / m…" text
+            // behind; restore the settled status once the fill loop ends.
+            if (!ct.IsCancellationRequested) RefreshStatus();
         }
     }
 
@@ -1376,21 +1464,32 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
                 {
                     while (!ct.IsCancellationRequested)
                     {
-                        // Held by playback or by the open viewer page: wait
-                        // rather than cancel, so the pass keeps its place and
-                        // its progress.
-                        while (IsBackfillPaused && !ct.IsCancellationRequested)
+                        // Held by playback or the open viewer page, or while
+                        // the visible pipeline has cards waiting for their
+                        // thumbnails: wait rather than cancel, so the pass
+                        // keeps its place and its progress.
+                        while ((IsBackfillPaused || Volatile.Read(ref _visibleThumbnailDemand) > 0)
+                               && !ct.IsCancellationRequested)
                         {
-                            await Task.Delay(250, ct).ConfigureAwait(false);
+                            await Task.Delay(100, ct).ConfigureAwait(false);
                         }
 
                         var index = Interlocked.Increment(ref next) - 1;
                         if (index >= pending.Count) break;
+                        var media = pending[index];
+
+                        // Already materialised by the visible pipeline: it
+                        // owns the thumbnail now, skip without re-decoding.
+                        if (_loadedItemIds.ContainsKey(media.ToString()))
+                        {
+                            ReportBackfillProgress(runId, Interlocked.Increment(ref completed), pending.Count);
+                            continue;
+                        }
 
                         await _thumbnailLoadSemaphore.WaitAsync(ct).ConfigureAwait(false);
                         try
                         {
-                            await GenerateThumbnailAsync(pending[index], ct).ConfigureAwait(false);
+                            await GenerateThumbnailAsync(media, ct).ConfigureAwait(false);
                         }
                         finally
                         {
@@ -1425,9 +1524,19 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     {
         try
         {
+            if (_loadedItemIds.ContainsKey(media.ToString())) return;
+
             if (media.Kind == MediaKind.Video)
             {
                 await _videoMetadataService.ExtractVideoThumbnailAsync(media, GalleryMetrics.ThumbMaxEdge, ct);
+            }
+            else if (_imageLoader.IsSvg(media))
+            {
+                // SVG thumbnails are the platform vector source itself (no
+                // SoftwareBitmap, no disk entry) and are created on the UI
+                // path; the backfill worker cannot build SvgImageSource and
+                // must not try the WIC decoder on it.
+                return;
             }
             else
             {
@@ -1701,48 +1810,222 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
 
     private void OnFileChanged(FileChangeInfo info)
     {
-        // Capture the load cts token. When LoadDirectoryAsync starts a new
-        // folder it cancels and replaces _loadCts, so any lambdas already
-        // enqueued will see the cancelled token and early-exit instead of
-        // mutating the new Items collection.
-        var token = _loadCts?.Token ?? CancellationToken.None;
         if (DirectoryScanner.IsRecycleBin(info.Path)) return;
 
-        var enqueued = _dispatcher.TryEnqueue(async () =>
+        // Watcher callbacks run on a pool thread and can arrive in large
+        // bursts (bulk copy / delete). Only enqueue the event and schedule a
+        // single debounced UI drain — one dispatcher work item per burst
+        // instead of one per file event.
+        bool schedule;
+        lock (_fileChangeLock)
         {
-            if (token.IsCancellationRequested) return;
+            _pendingFileChanges.Add(info);
+            schedule = !_fileChangeDrainScheduled;
+            if (schedule) _fileChangeDrainScheduled = true;
+        }
+
+        if (!schedule) return;
+        if (!_dispatcher.TryEnqueue(StartFileChangeTimer))
+        {
+            lock (_fileChangeLock) { _fileChangeDrainScheduled = false; }
+            Trace.TraceWarning($"OnFileChanged dropped (dispatcher unavailable): {info.ChangeType} {info.Path}");
+        }
+    }
+
+    private void StartFileChangeTimer()
+    {
+        if (_disposed) return;
+        if (_fileChangeTimer is null)
+        {
+            var t = _dispatcher.CreateTimer();
+            t.IsRepeating = false;
+            t.Tick += OnFileChangeTimerTick;
+            _fileChangeTimer = t;
+        }
+        _fileChangeTimer.Stop();
+        _fileChangeTimer.Interval = TimeSpan.FromMilliseconds(FileChangeDebounceMs);
+        _fileChangeTimer.Start();
+    }
+
+    private async void OnFileChangeTimerTick(DispatcherQueueTimer sender, object args)
+    {
+        List<FileChangeInfo> batch;
+        lock (_fileChangeLock)
+        {
+            _fileChangeDrainScheduled = false;
+            if (_pendingFileChanges.Count == 0) return;
+            batch = new List<FileChangeInfo>(_pendingFileChanges);
+            _pendingFileChanges.Clear();
+        }
+
+        var token = _loadCts?.Token ?? CancellationToken.None;
+        if (token.IsCancellationRequested || _disposed) return;
+
+        try
+        {
+            await _fileChangeGate.WaitAsync(token);
+            try
+            {
+                await ProcessFileChangeBatchAsync(batch, token);
+            }
+            finally
+            {
+                _fileChangeGate.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceError($"OnFileChangeTimerTick error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Processes one debounced watcher burst on the UI thread. Duplicate
+    /// Modified events for the same path collapse to the last one, Modified
+    /// events for files created in the same burst are skipped (the Created
+    /// handler already loads their current state), and deletions are collected
+    /// into one batch removal instead of O(n) work per deleted file.
+    /// </summary>
+    private async Task ProcessFileChangeBatchAsync(List<FileChangeInfo> batch, CancellationToken token)
+    {
+        var lastModifiedIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < batch.Count; i++)
+        {
+            if (batch[i].ChangeType == WatchChangeType.Modified)
+                lastModifiedIndex[batch[i].Path] = i;
+        }
+
+        var createdPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var modifiedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pendingDeletedIds = new HashSet<string>(StringComparer.Ordinal);
+
+        void FlushDeleted()
+        {
+            if (pendingDeletedIds.Count == 0) return;
+            if (RemoveSourcesByIds(pendingDeletedIds)) UpdateStatus();
+            pendingDeletedIds.Clear();
+        }
+
+        for (var i = 0; i < batch.Count && !token.IsCancellationRequested; i++)
+        {
+            var info = batch[i];
             try
             {
                 switch (info.ChangeType)
                 {
                     case WatchChangeType.Created:
+                        FlushDeleted();
+                        createdPaths.Add(info.Path);
+                        modifiedPaths.Remove(info.Path);
                         await HandleCreatedAsync(info, token);
                         break;
 
                     case WatchChangeType.Deleted:
-                        HandleDeleted(info);
+                        createdPaths.Remove(info.Path);
+                        modifiedPaths.Remove(info.Path);
+                        CollectDeletedIds(info, pendingDeletedIds);
                         break;
 
                     case WatchChangeType.Modified:
-                        await HandleModifiedAsync(info, token);
+                        if (lastModifiedIndex[info.Path] != i) break;
+                        if (createdPaths.Contains(info.Path)) break;
+                        modifiedPaths.Add(info.Path);
                         break;
 
                     case WatchChangeType.Renamed:
+                        FlushDeleted();
+                        modifiedPaths.Remove(info.Path);
+                        if (info.OldPath is not null) modifiedPaths.Remove(info.OldPath);
                         await HandleRenamedAsync(info, token);
                         break;
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Trace.TraceError($"OnFileChanged error for {info.Path} ({info.ChangeType}): {ex.Message}");
             }
-        });
-
-        if (!enqueued)
-        {
-            Trace.TraceWarning($"OnFileChanged dropped (dispatcher unavailable): {info.ChangeType} {info.Path}");
-            return;
         }
+
+        FlushDeleted();
+        if (modifiedPaths.Count > 0) ScheduleModifiedSettle(modifiedPaths);
+    }
+
+    /// <summary>
+    /// Modified events wait until writes settle (files being copied emit a
+    /// long tail of Modified events; reloading the thumbnail on each one both
+    /// burns CPU and decodes half-written files). Restartable debounce: any
+    /// new Modified batch pushes the settle deadline out.
+    /// </summary>
+    private void ScheduleModifiedSettle(HashSet<string> paths)
+    {
+        foreach (var path in paths) _pendingModifiedPaths.Add(path);
+        if (_modifiedDebounceTimer is null)
+        {
+            var t = _dispatcher.CreateTimer();
+            t.IsRepeating = false;
+            t.Tick += OnModifiedSettleTimerTick;
+            _modifiedDebounceTimer = t;
+        }
+        _modifiedDebounceTimer.Stop();
+        _modifiedDebounceTimer.Interval = TimeSpan.FromMilliseconds(ModifiedSettleMs);
+        _modifiedDebounceTimer.Start();
+    }
+
+    private async void OnModifiedSettleTimerTick(DispatcherQueueTimer sender, object args)
+    {
+        _modifiedDebounceTimer?.Stop();
+        if (_pendingModifiedPaths.Count == 0) return;
+        var paths = new List<string>(_pendingModifiedPaths);
+        _pendingModifiedPaths.Clear();
+
+        var token = _loadCts?.Token ?? CancellationToken.None;
+        if (token.IsCancellationRequested || _disposed) return;
+
+        try
+        {
+            await _fileChangeGate.WaitAsync(token);
+            try
+            {
+                foreach (var path in paths)
+                {
+                    if (token.IsCancellationRequested) break;
+                    try
+                    {
+                        await HandleModifiedAsync(new FileChangeInfo(WatchChangeType.Modified, path), token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        Trace.TraceError($"HandleModified error for {path}: {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                _fileChangeGate.Release();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void ResetFileChangeState()
+    {
+        lock (_fileChangeLock)
+        {
+            _pendingFileChanges.Clear();
+            _fileChangeDrainScheduled = false;
+        }
+        _fileChangeTimer?.Stop();
+        _modifiedDebounceTimer?.Stop();
+        _pendingModifiedPaths.Clear();
     }
 
     private async Task HandleCreatedAsync(FileChangeInfo info, CancellationToken token)
@@ -1830,29 +2113,39 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// Removes a source from the master list, the pending view and the loaded
-    /// collection (if present). Returns true if it was known.
+    /// Removes a batch of source ids from the master list, the pending view
+    /// and the loaded collection. One pass over each list for the whole batch
+    /// (bulk delete of N files is O(n) total, not O(n*N)). Returns true when
+    /// at least one id was known.
     /// </summary>
-    private bool RemoveSourceById(string id)
+    private bool RemoveSourcesByIds(HashSet<string> ids)
     {
-        bool known;
+        if (ids.Count == 0) return false;
+
+        bool known = false;
         lock (_remainingLock)
         {
-            known = _allSourceIds.Remove(id);
+            foreach (var id in ids)
+            {
+                if (_allSourceIds.Remove(id)) known = true;
+            }
             if (known)
             {
-                _allSources.RemoveAll(s => s.ToString() == id);
-                _remainingSources.RemoveAll(s => s.ToString() == id);
+                _allSources.RemoveAll(s => ids.Contains(s.ToString()));
+                _remainingSources.RemoveAll(s => ids.Contains(s.ToString()));
                 DiscoveredCount = _allSources.Count;
                 CanLoadMore = _remainingSources.Count > 0;
             }
         }
         if (!known) return false;
 
-        _metadataCache.TryRemove(id, out _);
-        if (_imageIndex.TryGetValue(id, out var loaded))
+        foreach (var id in ids)
         {
-            Items.Remove(loaded);
+            _metadataCache.TryRemove(id, out _);
+            if (_imageIndex.TryGetValue(id, out var loaded))
+            {
+                Items.Remove(loaded);
+            }
         }
         return true;
     }
@@ -1871,26 +2164,27 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         _ => UiCopy.ArchiveUnsupportedOrCorrupt
     };
 
-    private void HandleDeleted(FileChangeInfo info)
+    /// <summary>
+    /// Resolves the source ids a Deleted event removes: the direct file id
+    /// (loose .jpg / .mp4, kind-aware) or every entry whose archive path
+    /// matches (case-insensitive to mirror Windows file lookup).
+    /// </summary>
+    private void CollectDeletedIds(FileChangeInfo info, HashSet<string> ids)
     {
-        // Direct file deletion (loose .jpg / .mp4): match by id, using the
-        // kind from the extension so a .mp4 finds its VideoItem.
         var directId = MediaRef.FromFile(info.Path, _imageLoader.GetKindForFile(info.Path)).ToString();
-        if (!RemoveSourceById(directId))
+        lock (_remainingLock)
         {
-            // Archive deletion: remove every entry whose media points at the
-            // gone archive (case-insensitive to mirror Windows file lookup).
-            List<string> archiveIds;
-            lock (_remainingLock)
+            if (_allSourceIds.Contains(directId))
             {
-                archiveIds = _allSources
-                    .Where(m => string.Equals(m.Path, info.Path, StringComparison.OrdinalIgnoreCase))
-                    .Select(m => m.ToString())
-                    .ToList();
+                ids.Add(directId);
+                return;
             }
-            foreach (var id in archiveIds) RemoveSourceById(id);
+            foreach (var m in _allSources)
+            {
+                if (string.Equals(m.Path, info.Path, StringComparison.OrdinalIgnoreCase))
+                    ids.Add(m.ToString());
+            }
         }
-        UpdateStatus();
     }
 
     private async Task HandleModifiedAsync(FileChangeInfo info, CancellationToken token)
@@ -1907,7 +2201,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         modifiedItem.Thumbnail = null;
         modifiedItem.FullImage = null;
         modifiedItem.FullImageIsNative = false;
-        await LoadThumbnailAsync(modifiedItem, CancellationToken.None);
+        await LoadThumbnailAsync(modifiedItem, token);
         if (token.IsCancellationRequested) return;
 
         // size/mtime may have changed, which affects date/size ordering.
@@ -1929,7 +2223,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
                     .Select(m => m.ToString())
                     .ToList();
             }
-            foreach (var id in oldIds) RemoveSourceById(id);
+            RemoveSourcesByIds(new HashSet<string>(oldIds, StringComparer.Ordinal));
 
             if (File.Exists(info.Path) && ArchiveHelper.IsArchive(info.Path))
             {
@@ -1957,7 +2251,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             renamedItem.Thumbnail = null;
             renamedItem.FullImage = null;
             renamedItem.FullImageIsNative = false;
-            await LoadThumbnailAsync(renamedItem, CancellationToken.None);
+            await LoadThumbnailAsync(renamedItem, token);
             if (token.IsCancellationRequested) return;
         }
 
@@ -1975,6 +2269,8 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
 
     private async Task LoadThumbnailAsync(MediaItem item, CancellationToken ct)
     {
+        Interlocked.Increment(ref _visibleThumbnailDemand);
+        var handedOff = false;
         try
         {
             if (item.Thumbnail != null)
@@ -2001,7 +2297,10 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
                     {
                         await RunOnUiAsync(() =>
                         {
-                            if (!ct.IsCancellationRequested) item.Thumbnail = svgSource;
+                            if (ct.IsCancellationRequested) return;
+                            item.Thumbnail = svgSource;
+                            item.IsThumbnailLoading = false;
+                            handedOff = true;
                         });
                     }
                     return;
@@ -2024,9 +2323,20 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
                         if (item.Media.Kind == MediaKind.Video)
                         {
                             item.FullImage = src;
-                            if (item is VideoItem video && t.Duration is { } d)
-                                video.ApplyDuration(d);
+                            if (item is VideoItem video)
+                            {
+                                if (t.Duration is { } d)
+                                    video.ApplyDuration(d);
+                                // Thumbnail extraction already opened the
+                                // container and read the stream table; carry
+                                // the codec/audio facts forward so the first
+                                // Play does not repeat the FFmpeg open.
+                                if (!string.IsNullOrEmpty(t.VideoCodec))
+                                    video.ApplyCodec(t.VideoCodec, t.HasAudio);
+                            }
                         }
+                        item.IsThumbnailLoading = false;
+                        handedOff = true;
                         ThumbnailTimings.Add(ThumbnailPhase.UiHandoff, Stopwatch.GetTimestamp() - uiStarted);
                     });
                 }
@@ -2042,7 +2352,11 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            _dispatcher.TryEnqueue(() => item.IsThumbnailLoading = false);
+            Interlocked.Decrement(ref _visibleThumbnailDemand);
+            if (!handedOff)
+            {
+                _dispatcher.TryEnqueue(() => item.IsThumbnailLoading = false);
+            }
         }
     }
 

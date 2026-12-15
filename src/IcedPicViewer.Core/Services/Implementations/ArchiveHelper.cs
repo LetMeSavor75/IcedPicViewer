@@ -3,6 +3,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using SharpCompress.Archives;
 using SharpCompress.Readers;
 
@@ -109,10 +110,15 @@ public static class ArchiveHelper
         // that appears later is probed fresh instead of hitting a stale miss.
         if (size >= 0 || ticks != 0)
         {
+            if (ArchiveProbeCache.Count >= ArchiveProbeCacheLimit)
+                ArchiveProbeCache.Clear();
             ArchiveProbeCache[path] = (size, ticks, result);
         }
         return result;
     }
+
+    private const int ArchiveProbeCacheLimit = 4096;
+    private const int EntrySizeCacheLimit = 256;
 
     private static readonly ConcurrentDictionary<string, (long Size, long Ticks, bool IsArchive)> ArchiveProbeCache =
         new(StringComparer.OrdinalIgnoreCase);
@@ -130,6 +136,17 @@ public static class ArchiveHelper
         string archivePath,
         HashSet<string>? extensionFilter)
     {
+        // ZIP is the common archive type and carries a central directory, so
+        // reading it through System.IO.Compression skips the per-entry local
+        // header walk and decompression-size probes SharpCompress' streaming
+        // reader has to perform.
+        if (IsZipPath(archivePath))
+        {
+            foreach (var info in ListZipEntries(archivePath, extensionFilter))
+                yield return info;
+            yield break;
+        }
+
         using var fileStream = OpenArchiveFile(archivePath);
         using var reader = ReaderFactory.OpenReader(fileStream, new ReaderOptions { LeaveStreamOpen = true });
         while (reader.MoveToNextEntry())
@@ -161,6 +178,40 @@ public static class ArchiveHelper
         }
     }
 
+    private static IEnumerable<ArchiveEntryInfo> ListZipEntries(
+        string archivePath,
+        HashSet<string>? extensionFilter)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        foreach (var zipEntry in archive.Entries)
+        {
+            ArchiveEntryInfo? info = null;
+            try
+            {
+                var key = zipEntry.FullName;
+                if (string.IsNullOrEmpty(key)) continue;
+                if (key.EndsWith('/') || key.EndsWith('\\')) continue;
+
+                if (extensionFilter is not null &&
+                    !extensionFilter.Contains(Path.GetExtension(key)))
+                {
+                    continue;
+                }
+
+                info = new ArchiveEntryInfo(key, zipEntry.Length);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.TraceError($"ArchiveHelper.ListEntries skipped entry in {archivePath}: {ex.Message}");
+                continue;
+            }
+            if (info is not null) yield return info;
+        }
+    }
+
+    private static bool IsZipPath(string path) =>
+        Path.GetExtension(path).Equals(".zip", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// Reads the given archive entry into memory and returns a seekable
     /// <see cref="MemoryStream"/> over the decompressed bytes. The caller
@@ -188,6 +239,9 @@ public static class ArchiveHelper
     /// </exception>
     public static MemoryStream OpenEntryStream(string archivePath, string entryKey)
     {
+        if (IsZipPath(archivePath))
+            return OpenZipEntryStream(archivePath, entryKey);
+
         var fileStream = OpenArchiveFile(archivePath);
         try
         {
@@ -212,6 +266,40 @@ public static class ArchiveHelper
 
         throw new FileNotFoundException(
             $"Entry '{entryKey}' was not found in archive '{archivePath}'.");
+    }
+
+    private static MemoryStream OpenZipEntryStream(string archivePath, string entryKey)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        var entry = archive.GetEntry(entryKey)
+            ?? archive.GetEntry(NormalizeEntryKey(entryKey));
+
+        if (entry is null)
+        {
+            // Archive keys use '/', but entry keys from a few producers (and
+            // callers that pass a Windows-style path) use '\'.
+            var normalized = NormalizeEntryKey(entryKey);
+            foreach (var candidate in archive.Entries)
+            {
+                if (string.Equals(NormalizeEntryKey(candidate.FullName), normalized, StringComparison.Ordinal))
+                {
+                    entry = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (entry is null || string.IsNullOrEmpty(entry.FullName) || entry.FullName.EndsWith('/'))
+        {
+            throw new FileNotFoundException(
+                $"Entry '{entryKey}' was not found in archive '{archivePath}'.");
+        }
+
+        using var entryStream = entry.Open();
+        var memory = new MemoryStream();
+        entryStream.CopyTo(memory);
+        memory.Position = 0;
+        return memory;
     }
 
     /// <summary>
@@ -290,6 +378,8 @@ public static class ArchiveHelper
         foreach (var entry in ListEntries(archivePath, extensionFilter: null))
             map[NormalizeEntryKey(entry.Key)] = entry.UncompressedSize;
 
+        if (EntrySizeCache.Count >= EntrySizeCacheLimit)
+            EntrySizeCache.Clear();
         EntrySizeCache[archivePath] = (ticks, map);
         return map;
     }

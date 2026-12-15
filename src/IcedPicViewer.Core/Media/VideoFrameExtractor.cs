@@ -22,7 +22,9 @@ public readonly record struct VideoFrameExtract(
     int FrameHeight,
     int SourceWidth,
     int SourceHeight,
-    TimeSpan? Duration);
+    TimeSpan? Duration,
+    string VideoCodec = "",
+    bool HasAudio = false);
 
 /// <summary>
 /// Platform-agnostic first-frame extraction via FFmpeg.AutoGen.
@@ -52,7 +54,10 @@ public static class VideoFrameExtractor
                 Directory.CreateDirectory(tempDir);
                 var ext = Path.GetExtension(media.ArchiveEntry ?? ".mp4");
                 if (string.IsNullOrEmpty(ext)) ext = ".mp4";
-                var tempPath = Path.Combine(tempDir, $"ipv-thumb-{Guid.NewGuid():N}{ext}");
+                // "ipv-video-" prefix so VideoMetadataService's startup sweep
+                // ("ipv-video-*") also reclaims a thumbnail temp left behind by
+                // an unclean shutdown.
+                var tempPath = Path.Combine(tempDir, $"ipv-video-thumb-{Guid.NewGuid():N}{ext}");
                 try
                 {
                     ArchiveHelper.ExtractEntryToFile(media.Path, media.ArchiveEntry!, tempPath);
@@ -105,18 +110,24 @@ public static class VideoFrameExtractor
             }
 
             int videoStreamIdx = -1;
+            var hasAudio = false;
             for (var i = 0; i < (int)fmtCtx->nb_streams; i++)
             {
-                if (fmtCtx->streams[i]->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_VIDEO)
+                var codecType = fmtCtx->streams[i]->codecpar->codec_type;
+                if (codecType == AVMediaType.AVMEDIA_TYPE_VIDEO)
                 {
-                    videoStreamIdx = i;
-                    break;
+                    if (videoStreamIdx < 0) videoStreamIdx = i;
+                }
+                else if (codecType == AVMediaType.AVMEDIA_TYPE_AUDIO)
+                {
+                    hasAudio = true;
                 }
             }
             if (videoStreamIdx < 0) return null;
 
             var stream = fmtCtx->streams[videoStreamIdx];
             var codecParams = stream->codecpar;
+            var videoCodec = ffmpeg.avcodec_get_name(codecParams->codec_id) ?? string.Empty;
             var decoder = ffmpeg.avcodec_find_decoder(codecParams->codec_id);
             if (decoder == null) return null;
 
@@ -245,7 +256,7 @@ public static class VideoFrameExtractor
             // Decode + scale + copy: everything that produces the bitmap itself.
             ThumbnailTimings.Add(ThumbnailPhase.VideoFrame, Stopwatch.GetTimestamp() - decodeStarted);
 
-            return new VideoFrameExtract(bgraManaged, outW, outH, srcW, srcH, duration);
+            return new VideoFrameExtract(bgraManaged, outW, outH, srcW, srcH, duration, videoCodec, hasAudio);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

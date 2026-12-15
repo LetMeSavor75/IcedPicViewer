@@ -93,9 +93,24 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
     private readonly List<string> _playbackTempFiles = new();
     private readonly object _tempLock = new();
 
+    // Remux results are expensive (a full container copy of the source) and
+    // deterministic for a given source file, so keep a small bounded cache
+    // keyed by source path and validated by (size, mtime). Re-playing a .mov /
+    // .mkv in the same session reuses the remux instead of copying it again;
+    // ReleasePlaybackFilePath leaves cached entries in place (they are deleted
+    // by eviction or Dispose).
+    private readonly Dictionary<string, RemuxCacheEntry> _remuxCache =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _remuxCacheOrder = new();
+    private readonly HashSet<string> _remuxCachePaths = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxRemuxCacheEntries = 4;
+    private const long MaxRemuxCacheBytes = 4L * 1024 * 1024 * 1024;
+
     // <exe>\Data\TempVideo\ — created on first use, cleaned (files deleted)
     // at construction + Dispose. The directory comes from AppDataPaths.
     private readonly string _tempDir;
+
+    private readonly record struct RemuxCacheEntry(string TempPath, long SourceSize, long SourceTicks, long TempSize);
 
     public VideoMetadataService(IThumbnailCache thumbnailCache, IThumbnailDiskCache thumbnailDiskCache)
     {
@@ -143,6 +158,15 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
                 catch (Exception ex) { Trace.TraceWarning($"VideoMetadataService.Dispose: failed to delete {file}: {ex.Message}"); }
             }
             _playbackTempFiles.Clear();
+
+            foreach (var entry in _remuxCache.Values)
+            {
+                try { if (File.Exists(entry.TempPath)) File.Delete(entry.TempPath); }
+                catch (Exception ex) { Trace.TraceWarning($"VideoMetadataService.Dispose: failed to delete {entry.TempPath}: {ex.Message}"); }
+            }
+            _remuxCache.Clear();
+            _remuxCacheOrder.Clear();
+            _remuxCachePaths.Clear();
         }
     }
 
@@ -161,6 +185,17 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
         {
             try
             {
+                // Resolve the native directory (IPV_FFMPEG_ROOT / output root
+                // / runtimes fallback) before the first AutoGen call: touching
+                // ffmpeg.* with RootPath unset binds against the wrong place
+                // (or fails) on machines that rely on IPV_FFMPEG_ROOT.
+                FFmpegBootstrap.EnsureInitialized();
+                if (!FFmpegBootstrap.IsReady)
+                {
+                    Trace.TraceWarning("VideoMetadataService: FFmpeg warm-up skipped (natives unavailable)");
+                    return;
+                }
+
                 // ffmpeg.av_version_info() touches the native DLLs through
                 // the AutoGen wrapper. On a fresh process this is the call
                 // that costs the ~6.5 s — LoadLibrary on avutil-61 /
@@ -217,13 +252,13 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
     {
         if (maxSize < 1) return null;
 
-        var cacheKey = $"{media}|{maxSize}|{media.Kind}";
+        var cacheKey = MediaLoader.BuildThumbCacheKey(media, maxSize);
         if (_thumbnailCache.TryGet(cacheKey, out var cached) && cached is not null)
             return cached;
 
         // Persisted cache first: video thumbnails are the most expensive to
         // regenerate (FFmpeg open + seek + decode), so this is the biggest win.
-        var fromDisk = await _thumbnailDiskCache.TryGetAsync(media, maxSize, ct);
+        var fromDisk = await _thumbnailDiskCache.TryGetAsync(media, maxSize, ct).ConfigureAwait(false);
         if (fromDisk is { } disk)
         {
             _thumbnailCache.Store(cacheKey, disk);
@@ -240,11 +275,11 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
 
             var ow = f.SourceWidth > 0 ? f.SourceWidth : 0;
             var oh = f.SourceHeight > 0 ? f.SourceHeight : 0;
-            var thumb = new CachedThumb(sb, ow, oh, f.Duration);
+            var thumb = new CachedThumb(sb, ow, oh, f.Duration, f.VideoCodec, f.HasAudio);
             _thumbnailCache.Store(cacheKey, thumb);
             // See MediaLoader: this returns once the bitmap is cloned, so the
             // FFmpeg decode path is never blocked by the PNG encode.
-            await _thumbnailDiskCache.StoreAsync(media, maxSize, thumb, ct);
+            await _thumbnailDiskCache.StoreAsync(media, maxSize, thumb, ct).ConfigureAwait(false);
             return thumb;
         }
         catch (OperationCanceledException)
@@ -275,6 +310,28 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
             // Slow path: container is one MF can't play (.mov, .mkv,
             // .avi, .webm...). Remux into MP4 via FFmpeg (stream copy —
             // fails when the codec cannot live in MP4, e.g. VP8/VP9/ProRes).
+            var sourceInfo = new FileInfo(media.Path);
+            if (!sourceInfo.Exists)
+            {
+                return media.Path;
+            }
+            var sourceSize = sourceInfo.Length;
+            var sourceTicks = sourceInfo.LastWriteTimeUtc.Ticks;
+
+            lock (_tempLock)
+            {
+                if (_remuxCache.TryGetValue(media.Path, out var cached) &&
+                    cached.SourceSize == sourceSize &&
+                    cached.SourceTicks == sourceTicks &&
+                    File.Exists(cached.TempPath))
+                {
+                    // Refresh LRU order.
+                    _remuxCacheOrder.Remove(media.Path);
+                    _remuxCacheOrder.Add(media.Path);
+                    return cached.TempPath;
+                }
+            }
+
             var remuxedPath = Path.Combine(_tempDir, $"ipv-video-{Guid.NewGuid():N}.mp4");
             try
             {
@@ -291,10 +348,8 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
                 throw new FileNotFoundException(
                     $"RemuxToMp4 produced no output for {media.Path}", remuxedPath);
             }
-            lock (_tempLock)
-            {
-                _playbackTempFiles.Add(remuxedPath);
-            }
+            var tempSize = new FileInfo(remuxedPath).Length;
+            RegisterRemuxCacheEntry(media.Path, sourceSize, sourceTicks, remuxedPath, tempSize);
             return remuxedPath;
         }
 
@@ -354,6 +409,12 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
         bool isTracked;
         lock (_tempLock)
         {
+            if (_remuxCachePaths.Contains(path))
+            {
+                // Cached remux output: keep it for a likely replay. The cache
+                // evicts / Dispose deletes it later.
+                return;
+            }
             isTracked = _playbackTempFiles.Remove(path);
         }
         if (!isTracked)
@@ -389,6 +450,55 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
     /// remux to temp and discard in a single call. Idempotent; a
     /// missing file is not an error.
     /// </summary>
+    /// <summary>
+    /// Stores a finished remux in the bounded cache, replacing any previous
+    /// entry for the same source and evicting the oldest entries when the
+    /// entry-count or byte budget is exceeded.
+    /// </summary>
+    private void RegisterRemuxCacheEntry(
+        string sourcePath, long sourceSize, long sourceTicks, string tempPath, long tempSize)
+    {
+        List<string>? toDelete = null;
+        lock (_tempLock)
+        {
+            if (_remuxCache.TryGetValue(sourcePath, out var previous))
+            {
+                _remuxCacheOrder.Remove(sourcePath);
+                _remuxCachePaths.Remove(previous.TempPath);
+                _remuxCache.Remove(sourcePath);
+                if (!string.Equals(previous.TempPath, tempPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    (toDelete ??= new()).Add(previous.TempPath);
+                }
+            }
+
+            _remuxCache[sourcePath] = new RemuxCacheEntry(tempPath, sourceSize, sourceTicks, tempSize);
+            _remuxCachePaths.Add(tempPath);
+            _remuxCacheOrder.Add(sourcePath);
+
+            while (_remuxCacheOrder.Count > 1)
+            {
+                long total = 0;
+                foreach (var entry in _remuxCache.Values) total += entry.TempSize;
+                if (_remuxCacheOrder.Count <= MaxRemuxCacheEntries && total <= MaxRemuxCacheBytes) break;
+
+                var oldestSource = _remuxCacheOrder[0];
+                _remuxCacheOrder.RemoveAt(0);
+                if (_remuxCache.TryGetValue(oldestSource, out var oldest))
+                {
+                    _remuxCache.Remove(oldestSource);
+                    _remuxCachePaths.Remove(oldest.TempPath);
+                    (toDelete ??= new()).Add(oldest.TempPath);
+                }
+            }
+        }
+
+        if (toDelete is not null)
+        {
+            foreach (var file in toDelete) TryDeleteTempFileUntracked(file);
+        }
+    }
+
     private static void TryDeleteTempFileUntracked(string path)
     {
         if (string.IsNullOrEmpty(path)) return;

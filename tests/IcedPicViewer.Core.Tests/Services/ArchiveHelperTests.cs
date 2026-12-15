@@ -174,6 +174,36 @@ public sealed class ArchiveHelperTests : IDisposable
     }
 
     [Fact]
+    public void OpenEntryStream_BackslashKey_ShouldWork()
+    {
+        using var stream = ArchiveHelper.OpenEntryStream(_zipPath, "photos\\sunset.jpg");
+
+        Assert.NotNull(stream);
+        Assert.True(stream.Length > 0);
+        Assert.Equal(0, stream.Position);
+    }
+
+    [Fact]
+    public void ListEntries_ZipWithDirectoryEntry_ShouldSkipDirectories()
+    {
+        var path = Path.Combine(_tempDir, "dirs.zip");
+        using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            archive.CreateEntry("folder/");
+            var entry = archive.CreateEntry("folder/a.png");
+            using var writer = new StreamWriter(entry.Open());
+            writer.Write("x");
+        }
+
+        var entries = ArchiveHelper.ListEntries(
+            path,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png" }).ToList();
+
+        var single = Assert.Single(entries);
+        Assert.Equal("folder/a.png", single.Key);
+    }
+
+    [Fact]
     public void OpenEntryStream_MissingEntry_ShouldThrowFileNotFoundException()
     {
         Assert.Throws<FileNotFoundException>(() =>

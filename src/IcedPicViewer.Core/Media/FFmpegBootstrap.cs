@@ -14,7 +14,11 @@ namespace IcedPicViewer.Core.Media;
 /// </summary>
 public static class FFmpegBootstrap
 {
-    private static int _initialized;
+    // 0 = not started, 1 = initializing, 2 = done. Other callers wait on the
+    // lock while initialisation (DLL load + AutoGen wrapper JIT) is in
+    // progress instead of racing past it and seeing IsReady == false.
+    private static int _initState;
+    private static readonly object InitLock = new();
 
     public static bool IsReady { get; private set; }
 
@@ -31,41 +35,51 @@ public static class FFmpegBootstrap
 
     public static void EnsureInitialized()
     {
-        if (Interlocked.Exchange(ref _initialized, 1) == 1)
+        if (Volatile.Read(ref _initState) == 2)
             return;
 
-        try
+        lock (InitLock)
         {
-            var dir = ResolveNativeDirectory();
-            if (dir is null)
-            {
-                Trace.TraceWarning(
-                    "FFmpegBootstrap: native directory not found — video thumbs disabled. " +
-                    "Set IPV_FFMPEG_ROOT, run tools/Fetch-FFmpegNatives, or install ffmpeg shared libs.");
-                IsReady = false;
+            if (_initState == 2)
                 return;
+
+            try
+            {
+                var dir = ResolveNativeDirectory();
+                if (dir is null)
+                {
+                    Trace.TraceWarning(
+                        "FFmpegBootstrap: native directory not found — video thumbs disabled. " +
+                        "Set IPV_FFMPEG_ROOT, run tools/Fetch-FFmpegNatives, or install ffmpeg shared libs.");
+                    IsReady = false;
+                    return;
+                }
+
+                ffmpeg.RootPath = dir;
+                ResolvedRoot = dir;
+                var version = ffmpeg.av_version_info();
+
+                // Default FFmpeg log level is INFO and dumps to stderr. Complex
+                // MKV (PGS subtitles, multi-audio, Dolby Vision) spam probesize /
+                // "could not find codec parameters" warnings on every thumb open.
+                // Keep ERROR+ only — real open/decode failures still surface.
+                ffmpeg.av_log_set_level(ffmpeg.AV_LOG_ERROR);
+
+                Version = version;
+                IsReady = true;
+                Trace.TraceInformation($"FFmpegBootstrap: ready from {dir} ({version})");
             }
-
-            ffmpeg.RootPath = dir;
-            ResolvedRoot = dir;
-            var version = ffmpeg.av_version_info();
-
-            // Default FFmpeg log level is INFO and dumps to stderr. Complex
-            // MKV (PGS subtitles, multi-audio, Dolby Vision) spam probesize /
-            // "could not find codec parameters" warnings on every thumb open.
-            // Keep ERROR+ only — real open/decode failures still surface.
-            ffmpeg.av_log_set_level(ffmpeg.AV_LOG_ERROR);
-
-            Version = version;
-            IsReady = true;
-            Trace.TraceInformation($"FFmpegBootstrap: ready from {dir} ({version})");
-        }
-        catch (Exception ex)
-        {
-            IsReady = false;
-            ResolvedRoot = null;
-            Version = null;
-            Trace.TraceError($"FFmpegBootstrap: init failed: {ex.Message}");
+            catch (Exception ex)
+            {
+                IsReady = false;
+                ResolvedRoot = null;
+                Version = null;
+                Trace.TraceError($"FFmpegBootstrap: init failed: {ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _initState, 2);
+            }
         }
     }
 

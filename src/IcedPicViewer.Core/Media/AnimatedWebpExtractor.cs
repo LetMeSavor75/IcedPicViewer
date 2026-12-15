@@ -1,5 +1,6 @@
 // Copyright (c) IcedPicViewer. All rights reserved.
 
+using System.Buffers.Binary;
 using System.Diagnostics;
 using FFmpeg.AutoGen;
 using IcedPicViewer.Models;
@@ -48,7 +49,73 @@ public static class AnimatedWebpExtractor
         if (!FFmpegBootstrap.IsReady || media.IsInArchive || !File.Exists(media.Path))
             return Task.FromResult<IReadOnlyList<AnimatedFrame>?>(null);
 
-        return Task.Run<IReadOnlyList<AnimatedFrame>?>(() => ExtractAllFrames(media.Path, ct), ct);
+        return Task.Run<IReadOnlyList<AnimatedFrame>?>(
+            () => IsAnimatedWebpFile(media.Path) ? ExtractAllFrames(media.Path, ct) : null,
+            ct);
+    }
+
+    /// <summary>
+    /// Cheap RIFF chunk walk: true only when the container declares ANIM/ANMF
+    /// animation chunks. Still WebPs are the common case and must not pay for
+    /// a full FFmpeg open + decode just to discover they have a single frame.
+    /// </summary>
+    private static bool IsAnimatedWebpFile(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.RandomAccess);
+            Span<byte> header = stackalloc byte[12];
+            if (!ReadExactly(fs, header)) return false;
+            if (header[0] != (byte)'R' || header[1] != (byte)'I' || header[2] != (byte)'F' || header[3] != (byte)'F'
+                || header[8] != (byte)'W' || header[9] != (byte)'E' || header[10] != (byte)'B' || header[11] != (byte)'P')
+            {
+                return false;
+            }
+
+            Span<byte> chunk = stackalloc byte[8];
+            var length = fs.Length;
+            long pos = 12;
+            while (pos + 8 <= length)
+            {
+                fs.Position = pos;
+                if (!ReadExactly(fs, chunk)) return false;
+
+                var c0 = chunk[0];
+                var c1 = chunk[1];
+                var c2 = chunk[2];
+                var c3 = chunk[3];
+
+                if (c0 == (byte)'A' && c1 == (byte)'N' && c2 == (byte)'I' && c3 == (byte)'M') return true;
+                if (c0 == (byte)'A' && c1 == (byte)'N' && c2 == (byte)'M' && c3 == (byte)'F') return true;
+
+                // A VP8 / VP8L bitstream chunk means the file carries still
+                // image data, i.e. not an animation.
+                if (c0 == (byte)'V' && c1 == (byte)'P' && c2 == (byte)'8' && (c3 == (byte)' ' || c3 == (byte)'L'))
+                    return false;
+
+                var size = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
+                pos += 8 + (long)size + (size & 1u);
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceWarning($"AnimatedWebpExtractor: header probe failed for {path}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool ReadExactly(FileStream stream, Span<byte> buffer)
+    {
+        var read = 0;
+        while (read < buffer.Length)
+        {
+            var n = stream.Read(buffer[read..]);
+            if (n <= 0) return false;
+            read += n;
+        }
+        return true;
     }
 
     private static unsafe List<AnimatedFrame>? ExtractAllFrames(string path, CancellationToken ct)

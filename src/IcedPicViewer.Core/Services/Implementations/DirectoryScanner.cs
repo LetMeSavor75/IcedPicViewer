@@ -58,6 +58,20 @@ public class DirectoryScanner : IDirectoryScanner
         }
 
         var normalizedRoot = NormalizeRoot(rootPath);
+        var extensionSet = extensionMap is null
+            ? null
+            : new HashSet<string>(extensionMap.Keys, StringComparer.OrdinalIgnoreCase);
+
+        // Enumeration skips reparse points (junctions / symlinks): following
+        // them can duplicate whole subtrees or loop forever, and media
+        // libraries should not traverse links implicitly. Hidden/system items
+        // stay included (the compat default of the parameterless overload).
+        var enumerationOptions = new EnumerationOptions
+        {
+            RecurseSubdirectories = false,
+            IgnoreInaccessible = false,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+        };
 
         // Cache is used only for the production path, where a media extension
         // filter is always supplied. A null filter means "every file as Image",
@@ -87,7 +101,7 @@ public class DirectoryScanner : IDirectoryScanner
         }
 
         var directories = new Queue<string>();
-        directories.Enqueue(rootPath);
+        if (!IsRecycleBin(rootPath)) directories.Enqueue(rootPath);
 
         // P1 instrumentation counters. ElapsedMs fields are wall-clock and
         // only for relative comparison; see ScanStats.
@@ -105,7 +119,10 @@ public class DirectoryScanner : IDirectoryScanner
 
             var currentDir = directories.Dequeue();
 
-            if (IsRecycleBin(currentDir)) continue;
+            // Ancestors were already rejected when the directory was queued,
+            // so checking the leaf name is enough (avoids walking the full
+            // parent chain twice per directory).
+            if (_recycleBinNames.Contains(Path.GetFileName(currentDir))) continue;
 
             directoryCount++;
 
@@ -135,10 +152,9 @@ public class DirectoryScanner : IDirectoryScanner
                 foreach (var sub in cached!.Subdirectories)
                 {
                     dirEntry.Subdirectories.Add(sub);
-                    if (recursive)
+                    if (recursive && !_recycleBinNames.Contains(sub))
                     {
-                        var full = Path.Combine(currentDir, sub);
-                        if (!IsRecycleBin(full)) directories.Enqueue(full);
+                        directories.Enqueue(Path.Combine(currentDir, sub));
                     }
                 }
 
@@ -178,7 +194,7 @@ public class DirectoryScanner : IDirectoryScanner
                         archiveCount++;
                         if (currentPathReporter is not null) currentPathReporter.Report(full);
                         var archiveSw = Stopwatch.StartNew();
-                        var listed = await ListArchiveEntriesAsync(full, extensionMap, errorReporter, ct);
+                        var listed = await ListArchiveEntriesAsync(full, extensionMap, extensionSet, errorReporter, ct);
                         archiveMs += archiveSw.ElapsedMilliseconds;
                         var ca = new CachedArchive { Name = a.Name, Size = size, MtimeUtcTicks = ticks };
                         foreach (var e in listed)
@@ -202,7 +218,7 @@ public class DirectoryScanner : IDirectoryScanner
                     // File.Exists sequence cost two extra metadata syscalls per
                     // entry; the FileSystemInfo returned here already carries the
                     // attributes from the single FindNextFile pass.
-                    enumerator = new DirectoryInfo(currentDir).EnumerateFileSystemInfos().GetEnumerator();
+                    enumerator = new DirectoryInfo(currentDir).EnumerateFileSystemInfos("*", enumerationOptions).GetEnumerator();
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -231,8 +247,9 @@ public class DirectoryScanner : IDirectoryScanner
 
                         if (isDirectory)
                         {
-                            dirEntry.Subdirectories.Add(Path.GetFileName(info.FullName));
-                            if (recursive && !IsRecycleBin(info.FullName)) directories.Enqueue(info.FullName);
+                            var dirName = Path.GetFileName(info.FullName);
+                            dirEntry.Subdirectories.Add(dirName);
+                            if (recursive && !_recycleBinNames.Contains(dirName)) directories.Enqueue(info.FullName);
                             continue;
                         }
 
@@ -244,10 +261,15 @@ public class DirectoryScanner : IDirectoryScanner
                             archiveCount++;
                             if (currentPathReporter is not null) currentPathReporter.Report(entry);
                             var archiveSw = Stopwatch.StartNew();
-                            var listed = await ListArchiveEntriesAsync(entry, extensionMap, errorReporter, ct);
+                            var listed = await ListArchiveEntriesAsync(entry, extensionMap, extensionSet, errorReporter, ct);
                             archiveMs += archiveSw.ElapsedMilliseconds;
 
-                            var (size, ticks) = StatFile(entry);
+                            // The DirectoryInfo already carries the stat data
+                            // from the FindNextFile pass — no extra FileInfo
+                            // syscall is needed for the cache token.
+                            var (size, ticks) = info is FileInfo archiveInfo
+                                ? (archiveInfo.Length, archiveInfo.LastWriteTimeUtc.Ticks)
+                                : StatFile(entry);
                             var ca = new CachedArchive
                             {
                                 Name = Path.GetFileName(entry),
@@ -337,19 +359,10 @@ public class DirectoryScanner : IDirectoryScanner
     private static async Task<List<CachedArchiveEntry>> ListArchiveEntriesAsync(
         string archivePath,
         Dictionary<string, MediaKind>? extensionMap,
+        HashSet<string>? extensionSet,
         IProgress<ScanError>? errorReporter,
         CancellationToken ct)
     {
-        HashSet<string>? extensionSet = null;
-        if (extensionMap is not null)
-        {
-            extensionSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var ext in extensionMap.Keys)
-            {
-                extensionSet.Add(ext);
-            }
-        }
-
         List<ArchiveEntryInfo> entries;
         try
         {

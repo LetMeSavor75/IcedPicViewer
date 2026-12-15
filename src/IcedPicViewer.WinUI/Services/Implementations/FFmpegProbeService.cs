@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using FFmpeg.AutoGen;
+using IcedPicViewer.Core.Media;
 using IcedPicViewer.Core.Settings;
 
 namespace IcedPicViewer.Services.Implementations;
@@ -118,6 +119,7 @@ public sealed class FFmpegProbeService
 
     private void RunAllPhases(CancellationToken ct)
     {
+        FFmpegBootstrap.EnsureInitialized();
         RunPhase1();
         ct.ThrowIfCancellationRequested();
 

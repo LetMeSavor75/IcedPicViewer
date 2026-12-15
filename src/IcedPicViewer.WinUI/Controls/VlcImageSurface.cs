@@ -1,5 +1,4 @@
-// Copyright (c) IcedPicViewer. All rights reserved.
-
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -16,8 +15,19 @@ namespace IcedPicViewer.Controls;
 /// Software-rendered LibVLC video surface for WinUI (Image + WriteableBitmap).
 /// Deliberately no HWND VideoView — avoids airspace/child-window issues.
 /// </summary>
+/// <remarks>
+/// Frame handoff is triple-buffered and drop-oldest: VLC renders into its
+/// pinned buffer, <see cref="Display"/> copies the latest frame into a pooled
+/// snapshot (recycling any unconsumed snapshot), and a single coalesced UI
+/// callback writes whichever snapshot is newest into the WriteableBitmap.
+/// That avoids a fresh multi-MB <c>byte[]</c> per frame and prevents an
+/// unbounded dispatcher queue when the UI falls behind (4K @ 30 fps is
+/// ~1 GB/s of pixel traffic otherwise).
+/// </remarks>
 public sealed class VlcImageSurface : UserControl, IDisposable
 {
+    private static readonly byte[] FourccRv32 = "RV32"u8.ToArray();
+
     public static readonly DependencyProperty MediaPlayerProperty =
         DependencyProperty.Register(
             nameof(MediaPlayer),
@@ -43,6 +53,21 @@ public sealed class VlcImageSurface : UserControl, IDisposable
     private bool _callbacksSet;
     private bool _disposed;
     private readonly object _frameLock = new();
+
+    // Latest snapshot waiting for the UI thread (only one is kept; Display
+    // recycles an older unconsumed snapshot back into the pool).
+    private byte[]? _latestSnapshot;
+    private int _snapshotWidth;
+    private int _snapshotHeight;
+    private int _snapshotPitch;
+    private bool _uiUpdateQueued;
+
+    // Bumped whenever the format is (re)configured or freed, so a queued UI
+    // callback from an old format exits without touching the new state.
+    private int _formatGeneration;
+
+    // Recycled snapshot buffers. Access guarded by _frameLock.
+    private readonly Stack<byte[]> _bufferPool = new();
 
     public VlcImageSurface()
     {
@@ -96,19 +121,19 @@ public sealed class VlcImageSurface : UserControl, IDisposable
 
     private uint VideoFormat(ref IntPtr opaque, IntPtr chroma, ref uint width, ref uint height, ref uint pitches, ref uint lines)
     {
-        var fourcc = "RV32"u8;
-        Marshal.Copy(fourcc.ToArray(), 0, chroma, 4);
+        Marshal.Copy(FourccRv32, 0, chroma, 4);
 
-        _width = (int)width;
-        _height = (int)height;
-        _pitch = _width * 4;
-        pitches = (uint)_pitch;
-        lines = (uint)_height;
-
+        var w = (int)width;
+        var h = (int)height;
         lock (_frameLock)
         {
             FreeBufferCore();
-            _buffer = new byte[_pitch * _height];
+            _width = w;
+            _height = h;
+            _pitch = w * 4;
+            pitches = (uint)_pitch;
+            lines = (uint)h;
+            _buffer = new byte[_pitch * h];
             _bufferHandle = GCHandle.Alloc(_buffer, GCHandleType.Pinned);
         }
 
@@ -116,7 +141,8 @@ public sealed class VlcImageSurface : UserControl, IDisposable
         {
             try
             {
-                _bitmap = new WriteableBitmap(_width, _height);
+                if (_disposed) return;
+                _bitmap = new WriteableBitmap(w, h);
                 _image.Source = _bitmap;
             }
             catch (Exception ex)
@@ -143,20 +169,65 @@ public sealed class VlcImageSurface : UserControl, IDisposable
 
     private void Display(IntPtr opaque, IntPtr picture)
     {
-        byte[]? snapshot;
-        int w, h, pitch;
+        int generation;
         lock (_frameLock)
         {
             if (_buffer is null || _width <= 0 || _height <= 0) return;
-            snapshot = new byte[_buffer.Length];
-            System.Buffer.BlockCopy(_buffer, 0, snapshot, 0, _buffer.Length);
-            w = _width;
-            h = _height;
-            pitch = _pitch;
+            var length = _buffer.Length;
+            var snapshot = _bufferPool.Count > 0 ? _bufferPool.Pop() : null;
+            if (snapshot is null || snapshot.Length != length)
+                snapshot = new byte[length];
+            System.Buffer.BlockCopy(_buffer, 0, snapshot, 0, length);
+
+            if (_latestSnapshot is not null)
+            {
+                // Drop the previous unconsumed frame — only the newest matters.
+                _bufferPool.Push(_latestSnapshot);
+            }
+            _latestSnapshot = snapshot;
+            _snapshotWidth = _width;
+            _snapshotHeight = _height;
+            _snapshotPitch = _pitch;
+            if (_uiUpdateQueued) return;
+            _uiUpdateQueued = true;
+            generation = _formatGeneration;
         }
 
-        _dispatcher.TryEnqueue(() =>
+        _dispatcher.TryEnqueue(() => DrainLatestFrame(generation));
+    }
+
+    /// <summary>
+    /// UI thread: writes the newest snapshot into the WriteableBitmap, then
+    /// loops if another frame arrived while this one was being uploaded.
+    /// </summary>
+    private void DrainLatestFrame(int generation)
+    {
+        while (!_disposed)
         {
+            byte[] snapshot;
+            int w, h, pitch;
+            lock (_frameLock)
+            {
+                if (generation != _formatGeneration)
+                {
+                    // A newer format already reset _uiUpdateQueued; do not
+                    // touch it here or we could clear the new generation's
+                    // queued flag.
+                    return;
+                }
+                var latest = _latestSnapshot;
+                if (latest is null)
+                {
+                    _uiUpdateQueued = false;
+                    return;
+                }
+                snapshot = latest;
+                _latestSnapshot = null;
+                w = _snapshotWidth;
+                h = _snapshotHeight;
+                pitch = _snapshotPitch;
+            }
+
             try
             {
                 if (_bitmap is null || _bitmap.PixelWidth != w || _bitmap.PixelHeight != h)
@@ -167,7 +238,6 @@ public sealed class VlcImageSurface : UserControl, IDisposable
 
                 using (var stream = _bitmap.PixelBuffer.AsStream())
                 {
-                    // WriteableBitmap expects BGRA; RV32 is typically BGRA on Windows.
                     if (pitch == w * 4)
                     {
                         stream.Write(snapshot, 0, Math.Min(snapshot.Length, pitch * h));
@@ -185,7 +255,14 @@ public sealed class VlcImageSurface : UserControl, IDisposable
             {
                 Trace.TraceError($"VlcImageSurface.Display: {ex.Message}");
             }
-        });
+            finally
+            {
+                lock (_frameLock)
+                {
+                    _bufferPool.Push(snapshot);
+                }
+            }
+        }
     }
 
     private void FreeBuffer()
@@ -201,6 +278,10 @@ public sealed class VlcImageSurface : UserControl, IDisposable
         if (_bufferHandle.IsAllocated)
             _bufferHandle.Free();
         _buffer = null;
+        _latestSnapshot = null;
+        _bufferPool.Clear();
+        _formatGeneration++;
+        _uiUpdateQueued = false;
     }
 
     public void Dispose()

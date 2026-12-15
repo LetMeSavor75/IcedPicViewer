@@ -31,7 +31,9 @@ public partial class MasonryPanel : Panel
         DependencyProperty.Register(nameof(ItemWidth), typeof(double), typeof(MasonryPanel),
             new PropertyMetadata(200.0, OnLayoutPropertyChanged));
 
-    private readonly Dictionary<UIElement, double> _itemYPositions = new();
+    // Y position per child index (updated by ArrangeOverride). An array avoids
+    // per-child dictionary hashing/clear work on every layout pass.
+    private double[] _itemYPositions = [];
 
     public int ColumnCount
     {
@@ -78,7 +80,8 @@ public partial class MasonryPanel : Panel
     {
         var (actualItemWidth, spacing) = GetLayoutParams(availableSize);
 
-        var columnHeights = new double[ColumnCount > 0 ? ColumnCount : 3];
+        var columnCount = ColumnCount > 0 ? ColumnCount : 3;
+        var columnHeights = new double[columnCount];
 
         foreach (var child in Children)
         {
@@ -94,8 +97,12 @@ public partial class MasonryPanel : Panel
             columnHeights[shortestColumn] += desiredHeight + spacing;
         }
 
-        var maxHeight = columnHeights.Length > 0 ? columnHeights.Max() - spacing : 0;
-        return new Size(availableSize.Width, Math.Max(maxHeight, 0));
+        var maxHeight = 0.0;
+        for (var i = 0; i < columnHeights.Length; i++)
+        {
+            if (columnHeights[i] > maxHeight) maxHeight = columnHeights[i];
+        }
+        return new Size(availableSize.Width, Math.Max(maxHeight - spacing, 0));
     }
 
     protected override Size ArrangeOverride(Size finalSize)
@@ -110,7 +117,11 @@ public partial class MasonryPanel : Panel
         }
 
         var columnHeights = new double[columnCount];
-        _itemYPositions.Clear();
+        var childCount = Children.Count;
+        if (_itemYPositions.Length < childCount)
+        {
+            _itemYPositions = new double[childCount];
+        }
 
         int index = 0;
         foreach (var child in Children)
@@ -120,7 +131,7 @@ public partial class MasonryPanel : Panel
             var x = columnPositions[shortestColumn];
             var y = columnHeights[shortestColumn];
 
-            _itemYPositions[child] = y;
+            _itemYPositions[index] = y;
 
             var itemHeight = child.DesiredSize.Height;
             if (double.IsNaN(itemHeight) || itemHeight <= 0 || double.IsInfinity(itemHeight))
@@ -139,8 +150,7 @@ public partial class MasonryPanel : Panel
 
     public double GetItemYPosition(int index)
     {
-        if (index < 0 || index >= Children.Count) return 0;
-        var child = Children[index];
-        return _itemYPositions.TryGetValue(child, out var y) ? y : 0;
+        if (index < 0 || index >= Children.Count || index >= _itemYPositions.Length) return 0;
+        return _itemYPositions[index];
     }
 }

@@ -188,6 +188,11 @@ public sealed class VideoFrameExtractorTests : IDisposable
         Assert.Equal(1920, frame.SourceWidth);
         Assert.Equal(1080, frame.SourceHeight);
 
+        // The extractor also reports container facts from the same open so
+        // the gallery can populate VideoItem.Codec without a second FFmpeg open.
+        Assert.Equal("h264", frame.VideoCodec);
+        Assert.False(frame.HasAudio);
+
         // Exactly one tightly packed BGRA8 buffer — catches stride/pitch bugs.
         Assert.Equal(frame.FrameWidth * frame.FrameHeight * 4, frame.Bgra.Length);
 

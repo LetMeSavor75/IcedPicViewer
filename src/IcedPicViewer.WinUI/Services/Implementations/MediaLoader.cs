@@ -84,9 +84,34 @@ public class MediaLoader : IMediaLoader
         }
     }
 
+    /// <summary>
+    /// In-memory thumbnail cache key. Embeds the source file's (size, mtime)
+    /// just like the disk cache does, so an externally modified file can
+    /// never be masked by a stale LRU entry.
+    /// </summary>
+    internal static string BuildThumbCacheKey(MediaRef media, int maxSize)
+    {
+        long size = 0;
+        long ticks = 0;
+        try
+        {
+            var info = new FileInfo(media.Path);
+            if (info.Exists)
+            {
+                size = info.Length;
+                ticks = info.LastWriteTimeUtc.Ticks;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceWarning($"BuildThumbCacheKey stat failed for {media.Path}: {ex.Message}");
+        }
+        return $"{media}|{maxSize}|{media.Kind}|{size}|{ticks}";
+    }
+
     public async Task<CachedThumb?> LoadThumbnailAsync(MediaRef media, int maxSize, CancellationToken ct = default)
     {
-        var cacheKey = $"{media}|{maxSize}|{media.Kind}";
+        var cacheKey = BuildThumbCacheKey(media, maxSize);
         if (_thumbnailCache.TryGet(cacheKey, out var cached) && cached is not null)
             return cached;
 
@@ -95,7 +120,10 @@ public class MediaLoader : IMediaLoader
         // Persisted cache first: on a re-open this decodes a small thumbnail
         // instead of the full source, which is the difference between "cards
         // fill in slowly" and "images are already there".
-        var fromDisk = await _thumbnailDiskCache.TryGetAsync(media, maxSize, ct);
+        // ConfigureAwait(false) throughout: the gallery's visible path starts
+        // on the UI thread, and neither the archive decompression nor the
+        // cache file reads should ever run there.
+        var fromDisk = await _thumbnailDiskCache.TryGetAsync(media, maxSize, ct).ConfigureAwait(false);
         if (fromDisk is { } disk)
         {
             _thumbnailCache.Store(cacheKey, disk);
@@ -105,12 +133,12 @@ public class MediaLoader : IMediaLoader
         CachedThumb? thumb;
         if (media.IsInArchive)
         {
-            thumb = await LoadThumbnailFromArchiveAsync(media, maxSize, ct);
+            thumb = await LoadThumbnailFromArchiveAsync(media, maxSize, ct).ConfigureAwait(false);
         }
         else
         {
             if (!File.Exists(media.Path)) return null;
-            thumb = await LoadThumbnailFromFileAsync(media.Path, maxSize, ct);
+            thumb = await LoadThumbnailFromFileAsync(media.Path, maxSize, ct).ConfigureAwait(false);
         }
         if (thumb is { } t)
         {
@@ -119,7 +147,7 @@ public class MediaLoader : IMediaLoader
             // owns a bounded encode pool (PNG compression is ~5-10x a JPEG
             // encode), so the gallery is not held back by it, and the clone —
             // not this bitmap — is what the encoder touches.
-            await _thumbnailDiskCache.StoreAsync(media, maxSize, t, ct);
+            await _thumbnailDiskCache.StoreAsync(media, maxSize, t, ct).ConfigureAwait(false);
         }
         return thumb;
     }
@@ -446,7 +474,7 @@ public class MediaLoader : IMediaLoader
                 FileShare.Read,
                 bufferSize: SourceReadBufferSize,
                 FileOptions.Asynchronous);
-            return await DecodeToSoftwareBitmapAsync(fileStream.AsRandomAccessStream(), maxSize, ct);
+            return await DecodeToSoftwareBitmapAsync(fileStream.AsRandomAccessStream(), maxSize, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -460,8 +488,14 @@ public class MediaLoader : IMediaLoader
         try
         {
             ct.ThrowIfCancellationRequested();
-            using var entryStream = ArchiveHelper.OpenEntryStream(media.Path, media.ArchiveEntry!);
-            return await DecodeToSoftwareBitmapAsync(entryStream.AsRandomAccessStream(), maxSize, ct);
+            // ArchiveHelper.OpenEntryStream decompresses the whole entry
+            // synchronously; keep it off the UI thread (the visible gallery
+            // path invokes LoadThumbnailAsync from the dispatcher).
+            return await Task.Run(async () =>
+            {
+                using var entryStream = ArchiveHelper.OpenEntryStream(media.Path, media.ArchiveEntry!);
+                return await DecodeToSoftwareBitmapAsync(entryStream.AsRandomAccessStream(), maxSize, ct).ConfigureAwait(false);
+            }, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
