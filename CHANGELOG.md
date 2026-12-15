@@ -1,5 +1,14 @@
 # 更新日志
 
+## v0.29.0 (2026-12-15)
+
+**主题：动图 WebP 流式懒解码、FileWatcher 健壮性与 TAR/RAR 随机访问**
+
+- **动图 WebP 流式懒解码**：Core 新增 `AnimatedWebpDecoder`（保持 FFmpeg 上下文逐帧解码，保留 `AnimatedWebpExtractor` 批处理接口）；WinUI 新增 `AnimatedWebpPlayer`，后台线程解码并创建 `SoftwareBitmap`，UI 线程只做 `SetBitmapAsync`，有界预取 4 帧，播完在预取队列中提前重开文件循环；不再一次性解码最多 300 帧 / 512MB。查看器按帧延时异步切换，切图/关闭时取消并释放播放器。实测 160×120 动画 WebP 红蓝循环正常、进程稳定、工作集约 305 MB。
+- **FileWatcher 健壮性**：目录删除按子树前缀批量移除源；目录创建/移入自动递归扫描新子树；目录重命名/移出触发完整刷新，不再把目录当媒体项或留下旧路径；Watcher 缓冲区溢出新增 `WatchChangeType.Overflow` 并自动全量重扫当前目录；忽略无关文件的 `Modified` 事件；`supported → unsupported` 重命名正确移除源。实测临时目录删除/新建/重命名目录及扩展名改写行为全部正确。
+- **TAR / RAR 归档随机访问**：`.tar` / `.rar` 使用 SharpCompress 随机访问归档直接列条目、按 key 解出单个条目，失败（如 solid RAR）自动回退流式读取；压缩 tar（`.tar.gz` 等）保持原流式 reader。新增 TAR 直读与 TAR.GZ 回退测试（RAR 无本地真实样本，仅有失败回退保护）。
+- **验证**：Debug / Release 构建 0/0；Core 测试 212/212（新增 WebP 流式/循环重开/静态返回 null、TAR/TAR.GZ 用例）。
+
 ## v0.28.0 (2026-12-15)
 
 **主题：看图 / 看视频 / 扫描性能审计修复与 MKV 播放关闭卡顿修复**

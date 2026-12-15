@@ -141,6 +141,7 @@ FFmpeg 拉取产物在 `src/native/ffmpeg/win-x64/`（**不进 git**）。
 
 当前版本以仓库根 `Directory.Build.props` 的 `<Version>` 为准（解决方案级单一来源，全工程继承）；完整历史见 `CHANGELOG.md`。
 
+- **v0.29.0** - 动图 WebP 流式懒解码；FileWatcher 子树增删/重命名与溢出重扫；TAR/RAR 随机访问（详见 `CHANGELOG.md`）
 - **v0.28.0** - MKV 播放 / 关闭卡顿修复；扫描 / 缩略图 / 看图 / 看视频性能审计优化；缩略图缓存持久化 codec/音频；`run-release` 缺失 FFmpeg 自动拉取（详见 `CHANGELOG.md`）
 - **v0.27.0** - 窗口标题跟随当前目录 / 压缩包与文件名；构建信息保留在标题栏副标题（详见 `CHANGELOG.md`）
 - **v0.26.0** - 新增瀑布流 / 查看器「另存为...」；修复 MOV 快进后停播与视频封面缺失（详见 `CHANGELOG.md`）
