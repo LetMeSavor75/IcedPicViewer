@@ -1,5 +1,16 @@
 # 更新日志
 
+## v0.30.0 (2026-12-15)
+
+**主题：扫描并发与元数据随行、7z/RAR 归档补完与 CI**
+
+- **扫描器提速**：`DirectoryScanner` 改为有界并发（最多 4 个 worker）枚举目录与归档；`MediaRef` 新增 `FileSize` / `ModifiedUtcTicks`，扫描时随结果带出文件 size/mtime（归档条目带解压大小与归档 mtime）；图库分页、排序与 `EnsureMetadataAsync` 优先复用已携带元数据，缺失时才补 stat 且最多 4 并发；`FileScanCache` 升 v2 保存/恢复这些字段。`FileScanCache` 仍默认关闭（本地 9000 文件暖盘实测无缓存约 12 ms vs 开缓存约 30 ms）。
+- **归档补完**：确认 SharpCompress `ArchiveFactory.OpenArchive` 可读真实 7z，7z 接入随机访问（列条目/按 key 解出）；新增真实 RAR5 普通与 solid 样本回归（solid 随机访问失败自动回退流式读取），普通 RAR 走随机访问；`.tar.gz` 等压缩 tar 保持流式读取。
+- **CI**：新增 `.github/workflows/ci.yml`，push `master` / PR 在 `windows-latest` 跑 Release x64 solution 构建 + Core 测试，缓存 NuGet 与 `src/native/ffmpeg/win-x64`（键含 FFmpegExpectedSonames 声明）。
+- **清理**：删除死接口 `IMediaLoader.LoadImageStreamAsync` / `GetImageSizeAsync`；`ThumbnailDiskCache` 读缓存解码改用 `MemoryStream.AsRandomAccessStream()`，去掉一次 `DataWriter` / `InMemoryRandomAccessStream` 拷贝。
+- **文档**：`AGENTS.md` / `README.md` 同步 7z 支持、CI 以及扫描元数据、缓存版本、动图 WebP、Watcher、归档与 LibVLC 约定。
+- **验证**：Release solution 构建 0/0；Debug 构建 0/0；Core 测试 218/218（新增 7z、普通/solid RAR、并发多目录扫描、缓存保留元数据用例）；Debug 启动 smoke 正常无 `crash.log`。
+
 ## v0.29.0 (2026-12-15)
 
 **主题：动图 WebP 流式懒解码、FileWatcher 健壮性与 TAR/RAR 随机访问**
