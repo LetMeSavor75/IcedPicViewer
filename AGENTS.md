@@ -276,6 +276,10 @@ worker 解码后 `DispatcherQueue.TryEnqueue` 再写绑定属性。
 
 不要再往 csproj 加自定义 target 去删输出目录的 satellite culture 文件夹。官方机制是 `<SatelliteResourceLanguages>`（空值 = 不保留任何语言的 satellite 程序集），已在工程里配置。
 
+## 待办
+
+- H.264 MKV 避免整文件 remux（SSD 写放大）的方案、验证步骤与相关文件见仓库根 `TODO.md`（2026-12-15 记录，未开始）。
+
 ## 常见 AI 易犯错误
 
 - **违反「不要让我猜/记」铁律**（真实案例，别再犯）：
