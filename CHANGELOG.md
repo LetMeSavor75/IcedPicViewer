@@ -1,5 +1,16 @@
 # 更新日志
 
+## v0.28.0 (2026-12-15)
+
+**主题：看图 / 看视频 / 扫描性能审计修复与 MKV 播放关闭卡顿修复**
+
+- **MKV 播放 / 关闭卡顿**：LibVLC 原生 `Stop()` 会同步等待所有 VLC 线程 join，旧实现在 UI 线程执行导致关闭 / 切换视频无响应一阵；`VlcPlaybackService` 启动时后台预热 LibVLC，`Stop()` 改为工作线程排队并用信号量串行化 `LoadPathAsync`；`MediaPlayer` 的 Pause / Source=null / Dispose 同样移到后台线程；`VlcImageSurface` 改为每帧一个 Low 优先级 dispatcher 回调上传（不再紧循环占满 UI 线程），且不在 UI 线程清理 libvlc 回调 / 立即释放 pinned 帧缓冲。实测 VP9 MKV 关闭 19 ms、H.264 MKV 关闭 23 ms 切回图库，播放中切图与再次播放正常。
+- **FFmpeg 初始化与自动拉取**：`FFmpegBootstrap.EnsureInitialized` 改为线程安全（预热与首次抽帧不再竞态）；`VideoMetadataService` 预热先解析 native 目录（支持 `IPV_FFMPEG_ROOT`）；`tools/run-release.ps1` 检测声明的 FFmpeg DLL 缺失时自动调用 `Fetch-FFmpegNatives.ps1`，并在输出目录缺 DLL 时补齐。
+- **扫描与图库**：修复扫描批次重复入列；ZIP 走中央目录直读；跳过 reparse point 防环；`IsRecycleBin` 只查叶子名；归档缓存容量上限；排序 key 预计算；FileWatcher 事件 150 ms 批处理与 `Modified` 350 ms settle 防抖、批量删除降为 O(n)；分页与 watcher 元数据 stat 移到工作线程；Masonry 位置数组化；自动填充结束刷新状态栏。
+- **缩略图**：内存缩略图 key 带 size/mtime；磁盘缓存临时文件独立命名、写入不再整包拷贝、读取单次拷贝；归档缩略图解压移出 UI 线程；缓存 v4 持久化视频 codec / 音频信息（GenerationVersion 4），磁盘命中直接回填 `VideoItem.Codec`；可见加载与后台 backfill 去重并让出槽位；静态 WebP 先用 RIFF chunk 轻量预检。
+- **看图 / 视频抽帧**：查看器 `FullImage` 仅保留当前 ±1 并按窗口物理尺寸限制 Fit 解码（2048–5120）；动图 WebP 切图释放帧缓存；GIF / WebP / SVG 内存流去掉 DataWriter 中间拷贝；`VideoFrameExtractor` 同次 open 顺带返回 codec/hasAudio；`PlayAsync` 独立 generation + CTS，导航取消在途 metadata / remux / VLC 提取，remux 结果做有界 LRU 缓存。
+- **验证**：Debug / Release 构建 0/0；Core 测试 208/208（含真实 FFmpeg 用例）；D:\MV 实测 19 项扫描 0 错误、7 个视频缩略图与 codec/音频入库、VP9 MKV 播放 / 切图正常、关闭 19–23 ms 返回图库、H.264 MKV remux 缓存复用；GIF / 动画 WebP / 静态 WebP / SVG / JPG 混合目录正常。
+
 ## v0.27.0 (2026-12-05)
 
 **主题：窗口标题跟随当前目录 / 压缩包与文件名**

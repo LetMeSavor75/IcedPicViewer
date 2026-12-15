@@ -93,6 +93,8 @@ dotnet run --project src/IcedPicViewer.WinUI/IcedPicViewer.csproj -c Debug -p:Pl
 ./tools/run-release.ps1 -NoLaunch   # 只构建/部署，不启动
 ```
 
+`run-release` 会在 `src/native/ffmpeg/win-x64/` 缺少声明的 FFmpeg DLL 时自动调用 `Fetch-FFmpegNatives.ps1` 拉取。
+
 前置：.NET 11 runtime + **Windows App Runtime 2.7**。应用是 unpackaged，不需要开发者模式或包身份。
 
 - `-p:Platform=x64` **不可省略**：该工程只支持 x64，默认 `AnyCPU` 会失败。
@@ -139,6 +141,7 @@ FFmpeg 拉取产物在 `src/native/ffmpeg/win-x64/`（**不进 git**）。
 
 当前版本以仓库根 `Directory.Build.props` 的 `<Version>` 为准（解决方案级单一来源，全工程继承）；完整历史见 `CHANGELOG.md`。
 
+- **v0.28.0** - MKV 播放 / 关闭卡顿修复；扫描 / 缩略图 / 看图 / 看视频性能审计优化；缩略图缓存持久化 codec/音频；`run-release` 缺失 FFmpeg 自动拉取（详见 `CHANGELOG.md`）
 - **v0.27.0** - 窗口标题跟随当前目录 / 压缩包与文件名；构建信息保留在标题栏副标题（详见 `CHANGELOG.md`）
 - **v0.26.0** - 新增瀑布流 / 查看器「另存为...」；修复 MOV 快进后停播与视频封面缺失（详见 `CHANGELOG.md`）
 - **v0.25.1** - FFmpeg 9.1 原生升级、BuildTools / SharpCompress 补丁；视频抽帧与动图 WebP 真机回归通过（详见 `CHANGELOG.md`）
