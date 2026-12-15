@@ -31,6 +31,11 @@
     <ProjectReference Include="..\..\src\IcedPicViewer.Core\IcedPicViewer.Core.csproj" />
   </ItemGroup>
 
+  <!-- Archive regression fixtures (see ArchiveHelperTests). -->
+  <ItemGroup>
+    <None Update="TestData\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!--
     FFmpeg natives for VideoFrameExtractorTests. They are not in git (see
     tools/Fetch-FFmpegNatives.ps1), so this group is simply inactive on a clean

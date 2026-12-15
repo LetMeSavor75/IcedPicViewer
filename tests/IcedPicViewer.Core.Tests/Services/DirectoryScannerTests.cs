@@ -63,6 +63,26 @@ public sealed class DirectoryScannerTests : IDisposable
     }
 
     [Fact]
+    public async Task ScanAsync_CarriesFileSizeAndMtime()
+    {
+        var file = Path.Combine(_tempDir, "photo.jpg");
+        await File.WriteAllTextAsync(file, "12345");
+
+        var scanner = new DirectoryScanner();
+        var results = new List<MediaRef>();
+        await foreach (var source in scanner.ScanAsync(
+            _tempDir, recursive: false, extensions: new[] { (".jpg", MediaKind.Image) }))
+        {
+            results.Add(source);
+        }
+
+        var item = Assert.Single(results);
+        Assert.True(item.HasCarriedMetadata);
+        Assert.Equal(5, item.FileSize);
+        Assert.True(item.ModifiedUtcTicks > 0);
+    }
+
+    [Fact]
     public async Task ScanAsync_NoFilter_ShouldIncludeAllAsImage()
     {
         await File.WriteAllTextAsync(Path.Combine(_tempDir, "a.jpg"), "x");
@@ -263,6 +283,52 @@ public sealed class DirectoryScannerTests : IDisposable
         await File.WriteAllTextAsync(cacheFile, "garbage");
 
         Assert.Single(await CollectAsync(scanner, scanRoot, extMap));
+    }
+
+    [Fact]
+    public async Task ScanAsync_RecursiveManyDirectories_ReturnsAllFilesWithMetadata()
+    {
+        const int dirs = 12;
+        const int perDir = 25;
+        for (var d = 0; d < dirs; d++)
+        {
+            var dir = Path.Combine(_tempDir, $"d{d:D2}");
+            Directory.CreateDirectory(dir);
+            for (var f = 0; f < perDir; f++)
+                await File.WriteAllTextAsync(Path.Combine(dir, $"p{f:D2}.jpg"), "1234");
+        }
+
+        var scanner = new DirectoryScanner();
+        var results = await CollectAsync(
+            scanner, _tempDir, new[] { (".jpg", MediaKind.Image) });
+
+        Assert.Equal(dirs * perDir, results.Count);
+        Assert.All(results, r =>
+        {
+            Assert.True(r.HasCarriedMetadata);
+            Assert.Equal(4, r.FileSize);
+            Assert.True(r.ModifiedUtcTicks > 0);
+        });
+    }
+
+    [Fact]
+    public async Task ScanAsync_WithCache_PreservesCarriedMetadata()
+    {
+        var scanRoot = Path.Combine(_tempDir, "root_meta");
+        Directory.CreateDirectory(scanRoot);
+        var file = Path.Combine(scanRoot, "a.jpg");
+        await File.WriteAllTextAsync(file, "12345");
+
+        var extMap = new (string, MediaKind)[] { (".jpg", MediaKind.Image) };
+        var scanner = new DirectoryScanner(new FileScanCache(Path.Combine(_tempDir, "cache_meta")));
+
+        var first = Assert.Single(await CollectAsync(scanner, scanRoot, extMap));
+        var second = Assert.Single(await CollectAsync(scanner, scanRoot, extMap));
+
+        Assert.True(second.HasCarriedMetadata);
+        Assert.Equal(5, second.FileSize);
+        Assert.Equal(first.ModifiedUtcTicks, second.ModifiedUtcTicks);
+        Assert.Equal(new FileInfo(file).LastWriteTimeUtc.Ticks, second.ModifiedUtcTicks);
     }
 
     private static async Task<List<MediaRef>> CollectAsync(

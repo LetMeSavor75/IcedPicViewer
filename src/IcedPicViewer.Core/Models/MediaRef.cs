@@ -4,7 +4,7 @@ namespace IcedPicViewer.Models;
 
 /// <summary>
 /// Identifies a single media file (image or video), which may live either
-/// on disk as a regular file or inside an archive (zip / rar / tar / gz; not 7z).
+/// on disk as a regular file or inside an archive (zip / rar / 7z / tar.*).
 ///
 /// <para>
 /// <see cref="Path"/> is always the on-disk path: for a regular file, that's
@@ -35,15 +35,30 @@ namespace IcedPicViewer.Models;
 /// sufficient.
 /// </para>
 /// </summary>
-public readonly record struct MediaRef(string Path, string? ArchiveEntry, MediaKind Kind = MediaKind.Image)
+public readonly record struct MediaRef(
+    string Path,
+    string? ArchiveEntry,
+    MediaKind Kind = MediaKind.Image,
+    long FileSize = 0,
+    long ModifiedUtcTicks = 0)
 {
     public bool IsInArchive => ArchiveEntry is not null;
 
-    public static MediaRef FromFile(string path, MediaKind kind = MediaKind.Image)
-        => new(path, null, kind);
+    /// <summary>
+    /// True when the scanner already captured (size, mtime) for this source,
+    /// so the gallery can skip a fresh stat. For archive entries the size is
+    /// the uncompressed entry size and the mtime is the archive's mtime.
+    /// </summary>
+    public bool HasCarriedMetadata => ModifiedUtcTicks != 0;
 
-    public static MediaRef FromArchive(string archivePath, string entryPath, MediaKind kind = MediaKind.Image)
-        => new(archivePath, entryPath, kind);
+    public static MediaRef FromFile(
+        string path, MediaKind kind = MediaKind.Image, long fileSize = 0, long modifiedUtcTicks = 0)
+        => new(path, null, kind, fileSize, modifiedUtcTicks);
+
+    public static MediaRef FromArchive(
+        string archivePath, string entryPath, MediaKind kind = MediaKind.Image,
+        long fileSize = 0, long modifiedUtcTicks = 0)
+        => new(archivePath, entryPath, kind, fileSize, modifiedUtcTicks);
 
     public override string ToString() => IsInArchive ? $"{Path}!{ArchiveEntry}" : Path;
 }

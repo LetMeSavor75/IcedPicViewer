@@ -77,10 +77,10 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     // each call would otherwise start a new LoadNextPageAsync — that path
     // never sets IsLoadingMore (that flag is owned by LoadMoreAsync), so
     // without this guard a whole-drive scan would end up with N concurrent
-    // LoadNextPageAsync tasks, each spawning 6 GetImageSizeAsync fetchahead
-    // calls, and the WinRT STA marshal back to the UI thread (60+ in
-    // flight) would freeze the dispatcher. The result is a "window stops
-    // updating" symptom even though the process is still alive.
+    // LoadNextPageAsync tasks, each creating items and kicking off thumbnail
+    // handoffs / WinRT STA marshals back to the UI thread, which would freeze
+    // the dispatcher. The result is a "window stops updating" symptom even
+    // though the process is still alive.
     //
     // We deliberately use a private flag instead of IsLoadingMore because
     // the latter is what the "Load More" button observes — the button must
@@ -1290,12 +1290,14 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
 
         await Task.Run(() =>
         {
-            foreach (var media in missing)
-            {
-                ct.ThrowIfCancellationRequested();
-                var (size, mtime) = GetSourceMetadata(media);
-                _metadataCache[media.ToString()] = (size, mtime);
-            }
+            Parallel.ForEach(
+                missing,
+                new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
+                media =>
+                {
+                    var (size, mtime) = GetSourceMetadata(media);
+                    _metadataCache[media.ToString()] = (size, mtime);
+                });
         }, ct).ConfigureAwait(false);
     }
 
@@ -1630,24 +1632,59 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         // doing 30–200 of them inline on the UI thread stalls the page fill
         // (very noticeable on slow/network drives).
         List<MediaItem> created;
-        try
+        bool allKnown = true;
+        foreach (var media in batch)
         {
-            created = await Task.Run(() =>
+            if (!media.HasCarriedMetadata && !_metadataCache.ContainsKey(media.ToString()))
             {
-                var list = new List<MediaItem>(batch.Count);
-                foreach (var media in batch)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var (size, mtime) = GetSourceMetadata(media);
-                    _metadataCache[media.ToString()] = (size, mtime);
-                    list.Add(CreatePlaceholderItem(media, size, mtime));
-                }
-                return list;
-            }, ct);
+                allKnown = false;
+                break;
+            }
         }
-        catch (OperationCanceledException)
+
+        if (allKnown)
         {
-            return;
+            // Scanner already captured (size, mtime) for every source (or a
+            // previous sort cached it): no filesystem stat is needed at all.
+            created = new List<MediaItem>(batch.Count);
+            foreach (var media in batch)
+            {
+                var id = media.ToString();
+                if (!TryGetCarriedMetadata(media, out var meta) &&
+                    !_metadataCache.TryGetValue(id, out meta))
+                {
+                    meta = GetSourceMetadata(media);
+                }
+                _metadataCache[id] = meta;
+                created.Add(CreatePlaceholderItem(media, meta.Size, meta.ModifiedTime));
+            }
+        }
+        else
+        {
+            try
+            {
+                created = await Task.Run(() =>
+                {
+                    var list = new List<MediaItem>(batch.Count);
+                    foreach (var media in batch)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var id = media.ToString();
+                        if (!TryGetCarriedMetadata(media, out var meta) &&
+                            !_metadataCache.TryGetValue(id, out meta))
+                        {
+                            meta = GetSourceMetadata(media);
+                        }
+                        _metadataCache[id] = meta;
+                        list.Add(CreatePlaceholderItem(media, meta.Size, meta.ModifiedTime));
+                    }
+                    return list;
+                }, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
         }
         if (ct.IsCancellationRequested) return;
 
@@ -1716,8 +1753,24 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     /// exposed by SharpCompress and is uninteresting for cache invalidation
     /// when the archive file itself is the media of truth).
     /// </summary>
+    private static bool TryGetCarriedMetadata(MediaRef media, out (long Size, DateTime ModifiedTime) metadata)
+    {
+        if (media.HasCarriedMetadata)
+        {
+            var local = new DateTime(media.ModifiedUtcTicks, DateTimeKind.Utc).ToLocalTime();
+            metadata = (media.FileSize, local);
+            return true;
+        }
+        metadata = default;
+        return false;
+    }
+
     private static (long Size, DateTime ModifiedTime) GetSourceMetadata(MediaRef media)
     {
+        if (TryGetCarriedMetadata(media, out var carried))
+        {
+            return carried;
+        }
         if (!media.IsInArchive)
         {
             var info = new FileInfo(media.Path);

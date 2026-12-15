@@ -55,8 +55,9 @@ dotnet run --project src/IcedPicViewer.WinUI/IcedPicViewer.csproj -c Debug -p:Pl
 - 目标框架 **`net11.0-windows10.0.26100.0`**（SDK 版本由仓库根 `global.json` 固定）。**不要**给 `Microsoft.Extensions.Caching.Abstractions` / `Configuration.Abstractions` / `DependencyInjection.Abstractions` / `Diagnostics.Abstractions` / `FileProviders.Abstractions` / `Hosting.Abstractions` / `Logging.Abstractions` / `Options` / `Primitives` 加 `PackageReference`——.NET 11 起这 9 个已在共享框架内，显式引用会 `NU1510`，且版本错配会在运行期抛 `MissingMethodException`。`Microsoft.Extensions.Hosting` 仍需显式引用，版本必须与共享框架同号（当前 `11.0.0`，GA）。
 - 部署目录里的 `IcedPicViewer.exe` 可以直接双击启动；Debug 用 `dotnet run`，发布用 `run-release.ps1`。
 - 平台固定 **x64**（`Platform=x64`）；solution 里 WinUI 仅映射 x64。
-- **发布 = `run-release.ps1`**：Release 构建 → 复制到 `%USERPROFILE%\App\IcedPicViewer`（保留 `Data`）→ 开始菜单快捷方式 → 启动。不做 MSIX 打包。
+- **发布 = `run-release.ps1`**：Release 构建 → 复制到 `%USERPROFILE%\App\IcedPicViewer`（保留 `Data`）→ 开始菜单快捷方式 → 启动。不做 MSIX 打包。脚本检测到缺失 FFmpeg natives 会自动调用 `tools/Fetch-FFmpegNatives.ps1` 补齐。
 - 窗口标题/关于页统一显示 `v<Version> · <Debug|Release> · <短哈希> · <yyyy-MM-dd HH:mm>`；由 `BuildInfo.cs` 从程序集元数据读取，两项目同形，不要手写字符串。
+- **CI**：`.github/workflows/ci.yml` 在 push `master` / PR 上跑 `windows-latest`：Release solution（x64）构建 + Core 测试；缓存 NuGet 与 `src/native/ffmpeg/win-x64`（键含 WinUI csproj 的 `FFmpegExpectedSonames`）。改构建/测试命令时同步 workflow。
 
 #### 数据与持久化
 
@@ -64,6 +65,8 @@ dotnet run --project src/IcedPicViewer.WinUI/IcedPicViewer.csproj -c Debug -p:Pl
 - **新增任何持久化路径必须走 Core `AppDataPaths`**（`Root` / `SettingsFile` / `TempVideoDir` / `CrashLogFile`，或在其上 `Path.Combine`），不要再手写 `LocalApplicationData`。默认 `<exe>\Data`，可用 `IPV_DATA_DIR` 覆盖（测试/临时运行）。
 - Mica 在 `MainWindow.xaml` 里以 `<MicaBackdrop />` 直接声明（unpackaged 下同样生效）。
 - About 页 LGPL 链接直接打开 `<exe>\License\ffmpeg-LGPL.txt`；unpackaged 没有 `ms-appx` 包上下文，不要改回 `StorageFile.GetFileFromApplicationUriAsync`。
+- `ThumbnailDiskCache` 每项无损 PNG、编码离线有界（最多 4 并发、排队 ≤64）；`GenerationVersion` 当前 4（v4 缓存视频 codec/audio 头）。改变缩略图像素或缓存头格式必须递增。
+- `FileScanCache` 当前二进制版本 2（缓存文件带 size/mtime、归档条目带解压大小）；默认在 `App.xaml.cs` 注释掉（opt-in）。改格式必须递增 `Version`。
 
 ### 整 solution
 
@@ -189,9 +192,9 @@ dotnet test IcedPicViewer.slnx -c Debug
 | 项实现 | `MediaItem` + `ImageItem`/`VideoItem`（实现 Core `IMediaEntry`） |
 | 缩略图像素类型 | `BitmapImage` / `WinImageSource` |
 | 加载器 | `IMediaLoader` / `MediaLoader` |
-| drain 取尺寸 | `LoadNextPageAsync` + `_sizeFetchSemaphore` |
+| drain 取尺寸 | `IngestScanBatch` 优先用 `MediaRef` 携带的 (size, mtime) / `_metadataCache`；缺失时才 `GetSourceMetadata`（`EnsureMetadataAsync` 最多 4 并发） |
 | UI marshal | `DispatcherQueue.TryEnqueue` |
-| 解码 / 播放 | WIC / `MediaPlayerElement`（LibVLC 软渲染回退）；动图 WebP 走 FFmpeg 全帧 + 查看器帧时钟（平台栈只出静帧）；SVG 走平台 `SvgImageSource`；最长边 ≤ `RenderPolicy.PixelCrispMaxEdge`（96）的小图用最近邻放大 |
+| 解码 / 播放 | WIC / `MediaPlayerElement`（LibVLC 软渲染回退）；动图 WebP 走 FFmpeg 逐帧流式解码（`AnimatedWebpDecoder` + `AnimatedWebpPlayer`，有界预取 4 帧）+ 查看器帧时钟（平台栈只出静帧）；SVG 走平台 `SvgImageSource`；最长边 ≤ `RenderPolicy.PixelCrispMaxEdge`（96）的小图用最近邻放大 |
 | 键盘 / 鼠标侧键 | `WH_KEYBOARD` / `WH_MOUSE` thread-scope hook（同一个 `InstallInputHooks`） |
 | 扫描路径提示 | `CurrentScanningPath` |
 | `ImageItem` 类名 | 表示 `MediaKind.Image` 的子类，不是历史误名 |
@@ -206,6 +209,14 @@ RunScanAndBatchAsync ── ScanBatchSize/ScanBatchMs ── FlushScanBatch
 ```
 
 **不变量**：scanner 在 worker；`batchStartTick`；`_pageFillInFlight` ≠ `IsLoadingMore`；drain gate `Items.Count < PageSize`；缩略图经 UI 线程回写；切目录取消 CTS。
+
+#### 性能与健壮性约定
+
+- **扫描元数据随行**：`DirectoryScanner` 把扫描时取得的 `(FileSize, ModifiedUtcTicks)` 写进 `MediaRef`（`HasCarriedMetadata`）；图库分页、排序与 `EnsureMetadataAsync` 优先复用它，仅缺失时才 stat。目录枚举有界并发 `MaxScanConcurrency = 4`，不要退回单线程或无限并发。
+- **Watcher**：`GalleryViewModel` 批处理事件；目录 Created 递归扫描子树、Deleted 按路径前缀删子树、Renamed 区分媒体文件与目录（目录重命名/移出走重扫）；`FileSystemWatcher.Error` 发 `WatchChangeType.Overflow` 触发全量重扫；忽略无关文件的 `Modified`。
+- **动图 WebP**：`AnimatedWebpDecoder` 保持 FFmpeg 上下文逐帧解码；`AnimatedWebpPlayer` 在 worker 解码并创建 `SoftwareBitmap`（UI 线程只 `SetBitmapAsync`），有界预取 4 帧并在预取到 EOF 时提前重开循环。禁止退回一次性解码全帧列表。
+- **归档读取**：`.zip` 走 `ZipFile`；`.tar` / `.rar` / `.7z` 优先 `ArchiveFactory.OpenArchive` 随机访问，失败（如 solid RAR）自动回退 `ReaderFactory` 流式；`.tar.gz` 等压缩 tar 保持流式。支持格式变化同步 `README.md` 与 `ArchiveHelperTests`。
+- **LibVLC**：`MediaPlayer.Stop()` 会同步 join，必须留在后台线程（`VlcPlaybackService.StopAsync` → `StopCore`），不要直接调到 UI 线程。
 
 ## 定稿架构
 

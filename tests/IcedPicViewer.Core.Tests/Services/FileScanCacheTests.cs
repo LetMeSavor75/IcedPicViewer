@@ -35,10 +35,10 @@ public sealed class FileScanCacheTests : IDisposable
 
         var rootDir = new CachedDirectory { RelativePath = "", DirMtimeUtcTicks = 123 };
         rootDir.Subdirectories.Add("sub");
-        rootDir.Files.Add(new CachedFile("a.jpg", MediaKind.Image));
-        rootDir.Files.Add(new CachedFile("clip.mp4", MediaKind.Video));
+        rootDir.Files.Add(new CachedFile("a.jpg", MediaKind.Image, 111, 222));
+        rootDir.Files.Add(new CachedFile("clip.mp4", MediaKind.Video, 333, 444));
         var archive = new CachedArchive { Name = "pack.zip", Size = 4096, MtimeUtcTicks = 456 };
-        archive.Entries.Add(new CachedArchiveEntry("photos/b.png", MediaKind.Image));
+        archive.Entries.Add(new CachedArchiveEntry("photos/b.png", MediaKind.Image, 555));
         rootDir.Archives.Add(archive);
         snapshot.Directories[""] = rootDir;
 
@@ -64,12 +64,14 @@ public sealed class FileScanCacheTests : IDisposable
         Assert.Equal(123, rootDir.DirMtimeUtcTicks);
         Assert.Equal("sub", Assert.Single(rootDir.Subdirectories));
         Assert.Equal(2, rootDir.Files.Count);
-        Assert.Contains(rootDir.Files, f => f.Name == "clip.mp4" && f.Kind == MediaKind.Video);
+        Assert.Contains(rootDir.Files, f =>
+            f.Name == "clip.mp4" && f.Kind == MediaKind.Video && f.Size == 333 && f.MtimeUtcTicks == 444);
         var archive = Assert.Single(rootDir.Archives);
         Assert.Equal("pack.zip", archive.Name);
         Assert.Equal(4096, archive.Size);
         var entry = Assert.Single(archive.Entries);
         Assert.Equal("photos/b.png", entry.Key);
+        Assert.Equal(555, entry.Size);
 
         var subDir = loaded.Directories["sub"];
         Assert.Equal(789, subDir.DirMtimeUtcTicks);

@@ -2,6 +2,7 @@
 
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -651,15 +652,10 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     private static async Task<SoftwareBitmap?> DecodeAsync(byte[] payload, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        using var stream = new InMemoryRandomAccessStream();
-        using (var writer = new DataWriter(stream.GetOutputStreamAt(0)))
-        {
-            writer.WriteBytes(payload);
-            await writer.StoreAsync();
-            writer.DetachStream();
-        }
-        stream.Seek(0);
-
+        // Wrap the already-read payload directly instead of copying it into
+        // an InMemoryRandomAccessStream through a DataWriter first.
+        using var memory = new MemoryStream(payload, writable: false);
+        using var stream = memory.AsRandomAccessStream();
         var decoder = await BitmapDecoder.CreateAsync(stream);
         return await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
     }

@@ -4,6 +4,8 @@ using System.Formats.Tar;
 using System.IO.Compression;
 using System.Text;
 using IcedPicViewer.Services.Implementations;
+using SharpCompress.Common;
+using SharpCompress.Writers.SevenZip;
 
 namespace IcedPicViewer.Core.Tests.Services;
 
@@ -203,6 +205,59 @@ public sealed class ArchiveHelperTests : IDisposable
         using var stream = ArchiveHelper.OpenEntryStream(tarGz, match.Key);
         using var reader = new StreamReader(stream);
         Assert.Equal("fake jpeg content", reader.ReadToEnd());
+    }
+
+    [Fact]
+    public void ListEntries_7z_ShouldOpenDirectlyAndExtract()
+    {
+        var path = Path.Combine(_tempDir, "test.7z");
+        using (var file = File.Create(path))
+        using (var writer = new SevenZipWriter(file, new SevenZipWriterOptions(CompressionType.LZMA2)))
+        {
+            using var jpg = new MemoryStream(Encoding.UTF8.GetBytes("fake jpeg content"));
+            writer.Write("photos/sunset.jpg", jpg, modificationTime: null);
+            using var txt = new MemoryStream(Encoding.UTF8.GetBytes("not media"));
+            writer.Write("readme.txt", txt, modificationTime: null);
+        }
+
+        Assert.True(ArchiveHelper.IsArchive(path));
+        var filter = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".jpg" };
+        var entries = ArchiveHelper.ListEntries(path, filter).ToList();
+
+        var single = Assert.Single(entries);
+        Assert.Equal("photos/sunset.jpg", single.Key);
+        Assert.True(single.UncompressedSize > 0);
+
+        using var stream = ArchiveHelper.OpenEntryStream(path, "photos/sunset.jpg");
+        using var reader = new StreamReader(stream);
+        Assert.Equal("fake jpeg content", reader.ReadToEnd());
+    }
+
+    // Real RAR5 fixtures from SharpCompress' test archives (MIT):
+    // Rar5.rar (normal) and Rar5.solid.rar (solid, exercises the streaming
+    // fallback because random-access entry decoding fails on solid RAR).
+    [Theory]
+    [InlineData("Rar5.rar")]
+    [InlineData("Rar5.solid.rar")]
+    public void RealRar_NormalAndSolid_ShouldListAndExtractJpeg(string fileName)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "TestData", fileName);
+        Assert.True(File.Exists(path), $"missing fixture {path}");
+        Assert.True(ArchiveHelper.IsArchive(path));
+
+        var filter = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".jpg" };
+        var entries = ArchiveHelper.ListEntries(path, filter).ToList();
+
+        var jpg = Assert.Single(entries);
+        Assert.EndsWith("test.jpg", jpg.Key, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(40372, jpg.UncompressedSize);
+
+        using var stream = ArchiveHelper.OpenEntryStream(path, jpg.Key);
+        Assert.Equal(40372, stream.Length);
+        Span<byte> header = stackalloc byte[2];
+        Assert.Equal(2, stream.Read(header));
+        Assert.Equal(0xFF, header[0]);
+        Assert.Equal(0xD8, header[1]); // JPEG SOI
     }
 
     private string CreateTar(string fileName, bool gzip)

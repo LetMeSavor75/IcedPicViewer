@@ -48,42 +48,6 @@ public class MediaLoader : IMediaLoader
 
     public MediaKind GetKindForFile(string path) => MediaCatalog.GetKind(path);
 
-    public async Task<Stream?> LoadImageStreamAsync(MediaRef media, CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-
-        if (media.IsInArchive)
-        {
-            try
-            {
-                return ArchiveHelper.OpenEntryStream(media.Path, media.ArchiveEntry!);
-            }
-            catch (Exception ex)
-            {
-                Trace.TraceError($"LoadImageStreamAsync archive error for {media}: {ex.Message}");
-                return null;
-            }
-        }
-
-        if (!File.Exists(media.Path)) return null;
-        try
-        {
-            var fileStream = new FileStream(
-                media.Path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: SourceReadBufferSize,
-                useAsync: true);
-            return await Task.FromResult(fileStream);
-        }
-        catch (Exception ex)
-        {
-            Trace.TraceError($"LoadImageStreamAsync error for {media}: {ex.Message}");
-            return null;
-        }
-    }
-
     /// <summary>
     /// In-memory thumbnail cache key. Embeds the source file's (size, mtime)
     /// just like the disk cache does, so an externally modified file can
@@ -163,19 +127,6 @@ public class MediaLoader : IMediaLoader
             width,
             height,
             BitmapAlphaMode.Premultiplied);
-    }
-
-    public async Task<(int Width, int Height)?> GetImageSizeAsync(MediaRef media, CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-
-        if (media.IsInArchive)
-        {
-            return await GetSizeFromArchiveAsync(media, ct);
-        }
-
-        if (!File.Exists(media.Path)) return null;
-        return await GetSizeFromFileAsync(media.Path, ct);
     }
 
     public async Task<FullImageLoadResult?> LoadFullAsync(MediaRef media, int? targetMaxSize = 5120, CancellationToken ct = default)
@@ -483,44 +434,6 @@ public class MediaLoader : IMediaLoader
         catch (Exception ex)
         {
             Trace.TraceError($"LoadThumbnailAsync archive error for {media}: {ex.Message}");
-            return null;
-        }
-    }
-
-    private static async Task<(int Width, int Height)?> GetSizeFromFileAsync(string path, CancellationToken ct)
-    {
-        try
-        {
-            ct.ThrowIfCancellationRequested();
-            using var fileStream = new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: SourceReadBufferSize,
-                FileOptions.Asynchronous);
-            var decoder = await BitmapDecoder.CreateAsync(fileStream.AsRandomAccessStream());
-            return ((int)decoder.OrientedPixelWidth, (int)decoder.OrientedPixelHeight);
-        }
-        catch (Exception ex)
-        {
-            Trace.TraceError($"GetImageSizeAsync error for {path}: {ex.Message}");
-            return null;
-        }
-    }
-
-    private static async Task<(int Width, int Height)?> GetSizeFromArchiveAsync(MediaRef media, CancellationToken ct)
-    {
-        try
-        {
-            ct.ThrowIfCancellationRequested();
-            using var entryStream = ArchiveHelper.OpenEntryStream(media.Path, media.ArchiveEntry!);
-            var decoder = await BitmapDecoder.CreateAsync(entryStream.AsRandomAccessStream());
-            return ((int)decoder.OrientedPixelWidth, (int)decoder.OrientedPixelHeight);
-        }
-        catch (Exception ex)
-        {
-            Trace.TraceError($"GetImageSizeAsync archive error for {media}: {ex.Message}");
             return null;
         }
     }

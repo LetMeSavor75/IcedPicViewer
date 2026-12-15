@@ -37,20 +37,6 @@ public interface IMediaLoader
     IEnumerable<(string Extension, MediaKind Kind)> SupportedMedia { get; }
 
     /// <summary>
-    /// Opens a read stream over the image. The caller takes ownership of
-    /// the returned stream and is responsible for disposing it.
-    /// Returns null if the source does not exist or cannot be opened.
-    /// </summary>
-    /// <remarks>
-    /// Prefer <see cref="LoadFullAsync"/> over this method for
-    /// actual rendering — this raw stream does not apply EXIF
-    /// orientation, so a portrait photo shot with EXIF Rotation=6
-    /// would be returned sideways. Kept for callers that need the
-    /// un-rotated pixel data (e.g., for hashing or file copy).
-    /// </remarks>
-    Task<Stream?> LoadImageStreamAsync(MediaRef media, CancellationToken ct = default);
-
-    /// <summary>
     /// Loads the display source for the image, with EXIF orientation and
     /// scaling applied at the pixel level. The result carries the display
     /// source plus whether the decode ran at the source's native pixel size
@@ -88,13 +74,7 @@ public interface IMediaLoader
     /// </summary>
     Task<CachedThumb?> LoadThumbnailAsync(MediaRef media, int maxSize, CancellationToken ct = default);
 
-    /// <summary>
-    /// Returns the (oriented) pixel dimensions of the source. EXIF
-    /// rotation is applied: a 4000x3000 EXIF-6 photo reports 3000x4000
-    /// here. Returns null if the source can't be opened or decoded.
-    /// </summary>
-    Task<(int Width, int Height)?> GetImageSizeAsync(MediaRef media, CancellationToken ct = default);
-
+    /// <summary>True when the extension is one of the supported image/video formats.</summary>
     bool IsSupportedFormat(string path);
 
     /// <summary>

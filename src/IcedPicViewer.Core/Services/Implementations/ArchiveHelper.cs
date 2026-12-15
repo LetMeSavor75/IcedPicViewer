@@ -11,9 +11,11 @@ namespace IcedPicViewer.Services.Implementations;
 
 /// <summary>
 /// Lightweight wrapper around SharpCompress for reading image entries out of
-/// ZIP / RAR / TAR archives. Extension list still includes <c>.7z</c> for
-/// discovery, but SharpCompress cannot open real 7z containers (scan skips /
-/// errors). Deliberately read-only: we never modify the archive on disk.
+/// ZIP / RAR / 7z / TAR archives. Deliberately read-only: we never modify the
+/// archive on disk. ZIP uses <see cref="ZipFile"/>; uncompressed TAR, RAR and
+/// 7z use SharpCompress' random-access archive view (with a streaming-reader
+/// fallback for containers/entries that need sequential decoding, e.g. solid
+/// RAR); compressed TAR variants stream through <c>ReaderFactory</c>.
 ///
 /// <para>
 /// All public methods are synchronous I/O — callers are expected to be on a
@@ -147,7 +149,7 @@ public static class ArchiveHelper
             yield break;
         }
 
-        // Uncompressed .tar and .rar have random-access container indexes;
+        // Uncompressed .tar, .rar and .7z have random-access archive views;
         // opening the archive object avoids a full forward-reader walk.
         if (CanOpenDirectArchive(archivePath))
         {
@@ -226,15 +228,20 @@ public static class ArchiveHelper
 
     private static bool CanOpenDirectArchive(string path)
     {
+        // Compressed tars (.tar.gz / .tgz / .tar.xz / ...) have no
+        // random-access index: the compressed stream must be decompressed
+        // from the start, and SharpCompress cannot open them through
+        // ArchiveFactory. They intentionally stay on the streaming reader.
         var ext = Path.GetExtension(path);
         return ext.Equals(".tar", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".rar", StringComparison.OrdinalIgnoreCase);
+            || ext.Equals(".rar", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".7z", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
     /// Lists entries through SharpCompress' random-access archive view.
     /// Returns null when the archive cannot be opened that way so the caller
-    /// can fall back to the streaming reader (e.g. solid / unusual RAR).
+    /// can fall back to the streaming reader (e.g. unusual/encrypted RAR).
     /// </summary>
     private static List<ArchiveEntryInfo>? TryListViaArchiveFactory(
         string archivePath,

@@ -31,10 +31,11 @@ public interface IScanCache
 }
 
 /// <summary>A loose media file inside a cached directory.</summary>
-public readonly record struct CachedFile(string Name, MediaKind Kind);
+public readonly record struct CachedFile(
+    string Name, MediaKind Kind, long Size = 0, long MtimeUtcTicks = 0);
 
 /// <summary>An archive entry inside a cached archive.</summary>
-public readonly record struct CachedArchiveEntry(string Key, MediaKind Kind);
+public readonly record struct CachedArchiveEntry(string Key, MediaKind Kind, long Size = 0);
 
 /// <summary>A cached archive file and its entry list.</summary>
 public sealed class CachedArchive

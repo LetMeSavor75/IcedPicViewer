@@ -1,6 +1,7 @@
 // Copyright (c) IcedPicViewer. All rights reserved.
 
 using System.Diagnostics;
+using System.Threading.Channels;
 using IcedPicViewer.Models;
 using IcedPicViewer.Services.Interfaces;
 
@@ -10,6 +11,10 @@ public class DirectoryScanner : IDirectoryScanner
 {
     private static readonly HashSet<string> _recycleBinNames = new(
         ["$RECYCLE.BIN", "Recycler", "RECYCLED"], StringComparer.OrdinalIgnoreCase);
+
+    // Bounded filesystem enumeration concurrency: hides per-directory latency
+    // on HDD / network shares without drowning the drive in random seeks.
+    private const int MaxScanConcurrency = 4;
 
     private readonly IScanCache? _scanCache;
 
@@ -100,9 +105,6 @@ public class DirectoryScanner : IDirectoryScanner
             };
         }
 
-        var directories = new Queue<string>();
-        if (!IsRecycleBin(rootPath)) directories.Enqueue(rootPath);
-
         // P1 instrumentation counters. ElapsedMs fields are wall-clock and
         // only for relative comparison; see ScanStats.
         var discovered = 0;
@@ -112,19 +114,59 @@ public class DirectoryScanner : IDirectoryScanner
         long sumDirectoryMs = 0;
         long archiveMs = 0;
         var totalSw = Stopwatch.StartNew();
+        var saveLock = new object();
 
-        while (directories.Count > 0)
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = linkedCts.Token;
+
+        var mediaChannel = Channel.CreateBounded<MediaRef>(new BoundedChannelOptions(128)
         {
-            ct.ThrowIfCancellationRequested();
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        var directoryChannel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+        {
+            SingleReader = false,
+            SingleWriter = false,
+        });
 
-            var currentDir = directories.Dequeue();
+        var pendingDirectories = 0;
+        var activeWorkers = 0;
+
+        void EnqueueDirectory(string dir)
+        {
+            Interlocked.Increment(ref pendingDirectories);
+            if (!directoryChannel.Writer.TryWrite(dir))
+            {
+                if (Interlocked.Decrement(ref pendingDirectories) == 0)
+                {
+                    directoryChannel.Writer.TryComplete();
+                }
+            }
+        }
+
+        void Emit(MediaRef media)
+        {
+            token.ThrowIfCancellationRequested();
+            var count = Interlocked.Increment(ref discovered);
+            if (discoveredReporter is not null) discoveredReporter.Report(count);
+            if (mediaChannel.Writer.TryWrite(media)) return;
+            // Bounded channel full: block this scanner worker until the
+            // consumer drains a slot (or cancellation).
+            mediaChannel.Writer.WriteAsync(media, token).AsTask().GetAwaiter().GetResult();
+        }
+
+        void ProcessDirectory(string currentDir)
+        {
+            token.ThrowIfCancellationRequested();
 
             // Ancestors were already rejected when the directory was queued,
             // so checking the leaf name is enough (avoids walking the full
             // parent chain twice per directory).
-            if (_recycleBinNames.Contains(Path.GetFileName(currentDir))) continue;
+            if (_recycleBinNames.Contains(Path.GetFileName(currentDir))) return;
 
-            directoryCount++;
+            Interlocked.Increment(ref directoryCount);
 
             // Announce the directory before any blocking work so a slow folder
             // does not leave the status bar stuck on the previous one.
@@ -146,6 +188,7 @@ public class DirectoryScanner : IDirectoryScanner
             var dirEntry = new CachedDirectory { RelativePath = relPath, DirMtimeUtcTicks = dirMtimeTicks };
             var cacheable = true;
             var dirSw = Stopwatch.StartNew();
+            long localArchiveMs = 0;
 
             if (reuse)
             {
@@ -154,20 +197,19 @@ public class DirectoryScanner : IDirectoryScanner
                     dirEntry.Subdirectories.Add(sub);
                     if (recursive && !_recycleBinNames.Contains(sub))
                     {
-                        directories.Enqueue(Path.Combine(currentDir, sub));
+                        EnqueueDirectory(Path.Combine(currentDir, sub));
                     }
                 }
 
-                fileCount += cached.Files.Count;
+                Interlocked.Add(ref fileCount, cached.Files.Count);
                 foreach (var f in cached.Files)
                 {
-                    ct.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
                     dirEntry.Files.Add(f);
                     if (extensionMap!.TryGetValue(Path.GetExtension(f.Name), out var kind))
                     {
-                        discovered++;
-                        if (discoveredReporter is not null) discoveredReporter.Report(discovered);
-                        yield return MediaRef.FromFile(Path.Combine(currentDir, f.Name), kind);
+                        Emit(MediaRef.FromFile(
+                            Path.Combine(currentDir, f.Name), kind, f.Size, f.MtimeUtcTicks));
                     }
                 }
 
@@ -176,7 +218,7 @@ public class DirectoryScanner : IDirectoryScanner
                 // the directory mtime.
                 foreach (var a in cached.Archives)
                 {
-                    ct.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
                     var full = Path.Combine(currentDir, a.Name);
                     var (size, ticks) = StatFile(full);
                     if (size == a.Size && ticks == a.MtimeUtcTicks)
@@ -184,25 +226,23 @@ public class DirectoryScanner : IDirectoryScanner
                         dirEntry.Archives.Add(a);
                         foreach (var e in a.Entries)
                         {
-                            discovered++;
-                            if (discoveredReporter is not null) discoveredReporter.Report(discovered);
-                            yield return MediaRef.FromArchive(full, e.Key, e.Kind);
+                            token.ThrowIfCancellationRequested();
+                            Emit(MediaRef.FromArchive(full, e.Key, e.Kind, e.Size, ticks));
                         }
                     }
                     else
                     {
-                        archiveCount++;
+                        Interlocked.Increment(ref archiveCount);
                         if (currentPathReporter is not null) currentPathReporter.Report(full);
                         var archiveSw = Stopwatch.StartNew();
-                        var listed = await ListArchiveEntriesAsync(full, extensionMap, extensionSet, errorReporter, ct);
-                        archiveMs += archiveSw.ElapsedMilliseconds;
+                        var listed = ListArchiveEntries(full, extensionMap, extensionSet, errorReporter, token);
+                        localArchiveMs += archiveSw.ElapsedMilliseconds;
                         var ca = new CachedArchive { Name = a.Name, Size = size, MtimeUtcTicks = ticks };
                         foreach (var e in listed)
                         {
+                            token.ThrowIfCancellationRequested();
                             ca.Entries.Add(e);
-                            discovered++;
-                            if (discoveredReporter is not null) discoveredReporter.Report(discovered);
-                            yield return MediaRef.FromArchive(full, e.Key, e.Kind);
+                            Emit(MediaRef.FromArchive(full, e.Key, e.Kind, e.Size, ticks));
                         }
                         dirEntry.Archives.Add(ca);
                     }
@@ -221,7 +261,7 @@ public class DirectoryScanner : IDirectoryScanner
                     enumerator = new DirectoryInfo(currentDir).EnumerateFileSystemInfos("*", enumerationOptions).GetEnumerator();
                     while (true)
                     {
-                        ct.ThrowIfCancellationRequested();
+                        token.ThrowIfCancellationRequested();
 
                         FileSystemInfo info;
                         try
@@ -249,20 +289,23 @@ public class DirectoryScanner : IDirectoryScanner
                         {
                             var dirName = Path.GetFileName(info.FullName);
                             dirEntry.Subdirectories.Add(dirName);
-                            if (recursive && !_recycleBinNames.Contains(dirName)) directories.Enqueue(info.FullName);
+                            if (recursive && !_recycleBinNames.Contains(dirName))
+                            {
+                                EnqueueDirectory(info.FullName);
+                            }
                             continue;
                         }
 
-                        fileCount++;
+                        Interlocked.Increment(ref fileCount);
                         var entry = info.FullName;
 
                         if (ArchiveHelper.IsArchiveFileName(entry) && ArchiveHelper.IsArchive(entry))
                         {
-                            archiveCount++;
+                            Interlocked.Increment(ref archiveCount);
                             if (currentPathReporter is not null) currentPathReporter.Report(entry);
                             var archiveSw = Stopwatch.StartNew();
-                            var listed = await ListArchiveEntriesAsync(entry, extensionMap, extensionSet, errorReporter, ct);
-                            archiveMs += archiveSw.ElapsedMilliseconds;
+                            var listed = ListArchiveEntries(entry, extensionMap, extensionSet, errorReporter, token);
+                            localArchiveMs += archiveSw.ElapsedMilliseconds;
 
                             // The DirectoryInfo already carries the stat data
                             // from the FindNextFile pass — no extra FileInfo
@@ -278,10 +321,9 @@ public class DirectoryScanner : IDirectoryScanner
                             };
                             foreach (var e in listed)
                             {
+                                token.ThrowIfCancellationRequested();
                                 ca.Entries.Add(e);
-                                discovered++;
-                                if (discoveredReporter is not null) discoveredReporter.Report(discovered);
-                                yield return MediaRef.FromArchive(entry, e.Key, e.Kind);
+                                Emit(MediaRef.FromArchive(entry, e.Key, e.Kind, e.Size, ticks));
                             }
                             dirEntry.Archives.Add(ca);
                         }
@@ -301,10 +343,11 @@ public class DirectoryScanner : IDirectoryScanner
                             }
                             if (!include) continue;
 
-                            dirEntry.Files.Add(new CachedFile(Path.GetFileName(entry), kind));
-                            discovered++;
-                            if (discoveredReporter is not null) discoveredReporter.Report(discovered);
-                            yield return MediaRef.FromFile(entry, kind);
+                            var (size, ticks) = info is FileInfo fileInfo
+                                ? (fileInfo.Length, fileInfo.LastWriteTimeUtc.Ticks)
+                                : StatFile(entry);
+                            dirEntry.Files.Add(new CachedFile(Path.GetFileName(entry), kind, size, ticks));
+                            Emit(MediaRef.FromFile(entry, kind, size, ticks));
                         }
                     }
                 }
@@ -321,42 +364,131 @@ public class DirectoryScanner : IDirectoryScanner
                 }
             }
 
-            sumDirectoryMs += dirSw.ElapsedMilliseconds;
+            Interlocked.Add(ref sumDirectoryMs, dirSw.ElapsedMilliseconds);
+            Interlocked.Add(ref archiveMs, localArchiveMs);
 
             // Only cache a directory whose enumeration completed; a partially
             // enumerated (access-denied / vanished) directory would otherwise
             // be served from cache as if it were empty.
             if (cacheEnabled && cacheable)
             {
-                saveSnapshot!.Directories[relPath] = dirEntry;
+                lock (saveLock)
+                {
+                    saveSnapshot!.Directories[relPath] = dirEntry;
+                }
             }
         }
 
-        // Persist only on a completed scan. Archive listing happens inside the
-        // per-directory timing, so subtract it to keep EnumerateMs about pure
-        // enumeration.
-        if (cacheEnabled && !ct.IsCancellationRequested)
+        async Task WorkerAsync()
         {
-            saveSnapshot!.SavedUtcTicks = DateTime.UtcNow.Ticks;
-            _scanCache!.Save(saveSnapshot);
+            try
+            {
+                while (await directoryChannel.Reader.WaitToReadAsync(token).ConfigureAwait(false))
+                {
+                    while (directoryChannel.Reader.TryRead(out var currentDir))
+                    {
+                        try
+                        {
+                            ProcessDirectory(currentDir);
+                        }
+                        finally
+                        {
+                            if (Interlocked.Decrement(ref pendingDirectories) == 0)
+                            {
+                                directoryChannel.Writer.TryComplete();
+                            }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.TraceError($"DirectoryScanner worker error: {ex}");
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref activeWorkers) == 0)
+                {
+                    mediaChannel.Writer.TryComplete();
+                }
+            }
         }
 
-        statsReporter?.Report(new ScanStats(
-            DirectoryCount: directoryCount,
-            FileCount: fileCount,
-            ArchiveCount: archiveCount,
-            MediaCount: discovered,
-            ElapsedMs: totalSw.ElapsedMilliseconds,
-            EnumerateMs: Math.Max(0, sumDirectoryMs - archiveMs),
-            ArchiveMs: archiveMs));
+        if (!IsRecycleBin(rootPath))
+        {
+            EnqueueDirectory(rootPath);
+        }
+        else
+        {
+            directoryChannel.Writer.TryComplete();
+        }
+
+        var workerCount = Math.Clamp(Environment.ProcessorCount, 2, MaxScanConcurrency);
+        Interlocked.Exchange(ref activeWorkers, workerCount);
+        var workers = new Task[workerCount];
+        for (var i = 0; i < workerCount; i++)
+        {
+            // Cancellation is handled inside the worker loop via the linked
+            // token; passing ct here would only race Task.Run against it.
+            workers[i] = Task.Run(WorkerAsync, CancellationToken.None);
+        }
+
+        try
+        {
+            await foreach (var media in mediaChannel.Reader.ReadAllAsync(token).ConfigureAwait(false))
+            {
+                yield return media;
+            }
+
+            await Task.WhenAll(workers).ConfigureAwait(false);
+
+            // Persist only on a completed scan. Archive listing happens inside
+            // the per-directory timing, so subtract it to keep EnumerateMs
+            // about pure enumeration.
+            if (cacheEnabled && !ct.IsCancellationRequested)
+            {
+                saveSnapshot!.SavedUtcTicks = DateTime.UtcNow.Ticks;
+                _scanCache!.Save(saveSnapshot);
+            }
+
+            statsReporter?.Report(new ScanStats(
+                DirectoryCount: Volatile.Read(ref directoryCount),
+                FileCount: Volatile.Read(ref fileCount),
+                ArchiveCount: Volatile.Read(ref archiveCount),
+                MediaCount: Volatile.Read(ref discovered),
+                ElapsedMs: totalSw.ElapsedMilliseconds,
+                EnumerateMs: Math.Max(0, Interlocked.Read(ref sumDirectoryMs) - Interlocked.Read(ref archiveMs)),
+                ArchiveMs: Interlocked.Read(ref archiveMs)));
+        }
+        finally
+        {
+            linkedCts.Cancel();
+            directoryChannel.Writer.TryComplete();
+            mediaChannel.Writer.TryComplete();
+            try
+            {
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.TraceError($"DirectoryScanner worker shutdown error: {ex}");
+            }
+        }
     }
 
     /// <summary>
     /// Lists an archive's media entries, resolving each entry's kind from the
     /// extension map. Returns an empty list (and reports a scan error) when the
     /// archive cannot be read, so one bad archive never aborts the scan.
+    /// Runs synchronously on a scanner worker thread.
     /// </summary>
-    private static async Task<List<CachedArchiveEntry>> ListArchiveEntriesAsync(
+    private static List<CachedArchiveEntry> ListArchiveEntries(
         string archivePath,
         Dictionary<string, MediaKind>? extensionMap,
         HashSet<string>? extensionSet,
@@ -366,17 +498,13 @@ public class DirectoryScanner : IDirectoryScanner
         List<ArchiveEntryInfo> entries;
         try
         {
-            // ListEntries is a lazy generator: awaiting the raw IEnumerable out
-            // of Task.Run would return before enumerating, and the first
-            // MoveNext (which can throw, e.g. SharpCompress choking on a .7z)
-            // would happen outside this try/catch and abort the whole scan.
-            // .ToList() forces enumeration inside the lambda so one bad archive
-            // is reported and skipped instead.
-            entries = await Task.Run(() => ArchiveHelper.ListEntries(archivePath, extensionSet).ToList(), ct);
+            // .ToList() forces enumeration inside this try/catch so one bad
+            // archive is reported and skipped instead of aborting the scan.
+            entries = ArchiveHelper.ListEntries(archivePath, extensionSet).ToList();
         }
         catch (OperationCanceledException)
         {
-            return new List<CachedArchiveEntry>();
+            throw;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -395,7 +523,7 @@ public class DirectoryScanner : IDirectoryScanner
             var kind = extensionMap is not null && extensionMap.TryGetValue(ext, out var k)
                 ? k
                 : MediaKind.Image;
-            result.Add(new CachedArchiveEntry(entry.Key, kind));
+            result.Add(new CachedArchiveEntry(entry.Key, kind, entry.UncompressedSize));
         }
         return result;
     }

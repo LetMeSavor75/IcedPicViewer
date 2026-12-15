@@ -25,6 +25,8 @@
 *.png binary
 *.jpg binary
 *.ico binary
+*.rar binary
+*.7z binary
 *.dll binary
 *.so binary
 *.dylib binary

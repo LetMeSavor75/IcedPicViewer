@@ -30,7 +30,10 @@ namespace IcedPicViewer.Services.Implementations;
 public sealed class FileScanCache : IScanCache
 {
     private const string Magic = "IPVS";
-    private const int Version = 1;
+    // v2: cached files carry (size, mtime) and archive entries carry their
+    // uncompressed size so scan results can carry metadata into the gallery
+    // without re-statting every media source.
+    private const int Version = 2;
 
     // Safety net only: the data is already validated by directory mtime (dirs /
     // loose files) and archive (size, mtime). The TTL bounds the damage if the
@@ -165,6 +168,8 @@ public sealed class FileScanCache : IScanCache
         {
             writer.Write(f.Name);
             writer.Write((byte)f.Kind);
+            writer.Write(f.Size);
+            writer.Write(f.MtimeUtcTicks);
         }
 
         writer.Write(dir.Archives.Count);
@@ -178,6 +183,7 @@ public sealed class FileScanCache : IScanCache
             {
                 writer.Write(e.Key);
                 writer.Write((byte)e.Kind);
+                writer.Write(e.Size);
             }
         }
     }
@@ -195,7 +201,13 @@ public sealed class FileScanCache : IScanCache
 
         var fileCount = ReadCount(reader, MaxListItems);
         for (var i = 0; i < fileCount; i++)
-            dir.Files.Add(new CachedFile(reader.ReadString(), (MediaKind)reader.ReadByte()));
+        {
+            var name = reader.ReadString();
+            var kind = (MediaKind)reader.ReadByte();
+            var size = reader.ReadInt64();
+            var mtime = reader.ReadInt64();
+            dir.Files.Add(new CachedFile(name, kind, size, mtime));
+        }
 
         var archiveCount = ReadCount(reader, MaxListItems);
         for (var i = 0; i < archiveCount; i++)
@@ -208,7 +220,12 @@ public sealed class FileScanCache : IScanCache
             };
             var entryCount = ReadCount(reader, MaxListItems);
             for (var j = 0; j < entryCount; j++)
-                archive.Entries.Add(new CachedArchiveEntry(reader.ReadString(), (MediaKind)reader.ReadByte()));
+            {
+                var key = reader.ReadString();
+                var kind = (MediaKind)reader.ReadByte();
+                var size = reader.ReadInt64();
+                archive.Entries.Add(new CachedArchiveEntry(key, kind, size));
+            }
             dir.Archives.Add(archive);
         }
 

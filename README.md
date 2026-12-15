@@ -12,7 +12,7 @@
 
 ## 功能（产品能力）
 
-- 打开文件夹 → 递归扫描；**ZIP / RAR / tar.\*** 内媒体展平进同一瀑布流（**不含 7z**，见下）
+- 打开文件夹 → 递归扫描；**ZIP / RAR / 7z / tar.\*** 内媒体展平进同一瀑布流
 - **瀑布流**（3 列铺满宽度，间距 8）
 - **混合加载**：边扫边灌到约 200 张停；滚到底自动继续（查看器翻页亦可续载）
 - 悬停信息：文件名 / 尺寸·时长·大小 / 位置
@@ -32,7 +32,7 @@
 | 图片解码 | WIC |
 | 视频播放 | `MediaPlayerElement`（系统编解码；部分容器 FFmpeg remux）；LibVLC 软渲染回退（`VlcImageSurface`） |
 | 键盘全局路径 | `WH_KEYBOARD` hook（见 `AGENTS.md`） |
-| 动图 GIF / WebP | GIF：平台原生动画器；WebP：平台栈只出静帧（实测）→ 查看器自绘帧时钟（FFmpeg 全帧解码） |
+| 动图 GIF / WebP | GIF：平台原生动画器；WebP：平台栈只出静帧（实测）→ 查看器自绘帧时钟（FFmpeg 逐帧流式解码，有界预取 4 帧） |
 
 ### 支持的格式（诚实版）
 
@@ -42,8 +42,7 @@
 | **SVG** | `.svg` | 平台矢量源（`SvgImageSource`），任意缩放清晰 |
 | **图片（扫描会进列表）** | 另含 `.heic` `.avif` | **扩展名会扫到**；需系统/商店 HEIF / AV1 扩展 |
 | **视频** | `.mp4` `.mkv` `.mov` `.avi` `.webm` `.flv` | 缩略图：FFmpeg；播放：见上表 |
-| **压缩包内媒体** | `.zip` `.rar` `.tar` `.tgz` / `tar.gz` 等 | SharpCompress 可读 |
-| **7z** | — | **不支持**（扫描可能记 error，不展开内容） |
+| **压缩包内媒体** | `.zip` `.rar` `.7z` `.tar` `.tgz` / `tar.gz` 等 | ZIP 直读；TAR / RAR / 7z 随机访问（solid RAR 自动回退流式）；压缩 tar 流式读取（SharpCompress） |
 
 扩展名清单以 `IcedPicViewer.Core` 的 `MediaCatalog` / `ArchiveHelper` 为准。
 
