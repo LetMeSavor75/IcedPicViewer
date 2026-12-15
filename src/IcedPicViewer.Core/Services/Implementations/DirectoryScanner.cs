@@ -492,6 +492,9 @@ public class DirectoryScanner : IDirectoryScanner
             {
                 Trace.TraceError($"FileSystemWatcher restart failed for {rootPath}: {ex2.GetType().Name}: {ex2.Message}");
             }
+            // Some events were lost while the buffer was overflowing/failing;
+            // ask the consumer to resync instead of leaving a stale gallery.
+            onChanged(new FileChangeInfo(WatchChangeType.Overflow, rootPath));
         };
 
         watcher.EnableRaisingEvents = true;

@@ -1,6 +1,8 @@
 // Copyright (c) IcedPicViewer. All rights reserved.
 
+using System.Formats.Tar;
 using System.IO.Compression;
+using System.Text;
 using IcedPicViewer.Services.Implementations;
 
 namespace IcedPicViewer.Core.Tests.Services;
@@ -171,6 +173,69 @@ public sealed class ArchiveHelperTests : IDisposable
         Assert.NotNull(stream);
         Assert.True(stream.Length > 0);
         Assert.Equal(0, stream.Position);
+    }
+
+    [Fact]
+    public void ListEntries_Tar_ShouldReturnFilteredEntriesAndOpenDirectly()
+    {
+        var tar = CreateTar("test.tar", gzip: false);
+        var filter = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".jpg" };
+
+        var entries = ArchiveHelper.ListEntries(tar, filter).ToList();
+
+        var single = Assert.Single(entries);
+        Assert.Equal("photos/sunset.jpg", single.Key);
+        Assert.True(single.UncompressedSize > 0);
+
+        using var stream = ArchiveHelper.OpenEntryStream(tar, "photos/sunset.jpg");
+        using var reader = new StreamReader(stream);
+        Assert.Equal("fake jpeg content", reader.ReadToEnd());
+    }
+
+    [Fact]
+    public void OpenEntryStream_TarGz_ShouldFallBackToStreamingReader()
+    {
+        var tarGz = CreateTar("test.tar.gz", gzip: true);
+
+        var entries = ArchiveHelper.ListEntries(tarGz, null).ToList();
+        var match = Assert.Single(entries, e => e.Key.EndsWith("photos/sunset.jpg", StringComparison.Ordinal));
+
+        using var stream = ArchiveHelper.OpenEntryStream(tarGz, match.Key);
+        using var reader = new StreamReader(stream);
+        Assert.Equal("fake jpeg content", reader.ReadToEnd());
+    }
+
+    private string CreateTar(string fileName, bool gzip)
+    {
+        var path = Path.Combine(_tempDir, fileName);
+        using var file = File.Create(path);
+        if (!gzip)
+        {
+            WriteTar(file);
+            return path;
+        }
+        using var gzipStream = new GZipStream(file, CompressionLevel.Fastest, leaveOpen: true);
+        WriteTar(gzipStream);
+        return path;
+    }
+
+    private static void WriteTar(Stream stream)
+    {
+        using var writer = new TarWriter(stream, TarEntryFormat.Pax, leaveOpen: true);
+        using (var jpg = new MemoryStream(Encoding.UTF8.GetBytes("fake jpeg content")))
+        {
+            writer.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, "photos/sunset.jpg")
+            {
+                DataStream = jpg,
+            });
+        }
+        using (var txt = new MemoryStream(Encoding.UTF8.GetBytes("not media")))
+        {
+            writer.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, "readme.txt")
+            {
+                DataStream = txt,
+            });
+        }
     }
 
     [Fact]

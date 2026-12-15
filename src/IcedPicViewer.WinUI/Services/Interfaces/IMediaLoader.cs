@@ -62,12 +62,12 @@ public interface IMediaLoader
     Task<FullImageLoadResult?> LoadFullAsync(MediaRef media, int? targetMaxSize = 5120, CancellationToken ct = default);
 
     /// <summary>
-    /// Frames of an animated WebP for the viewer's own frame clock (the
-    /// platform imaging stack serves WebP as a still — verified). Null for
-    /// still images, unsupported paths (archive entries), or when a decode
-    /// budget cap is hit; callers keep the static image in that case.
+    /// Lazy streaming player for an animated WebP for the viewer's own frame
+    /// clock (the platform imaging stack serves WebP as a still — verified).
+    /// Null for still images, unsupported paths (archive entries) or missing
+    /// files; callers keep the static image in that case.
     /// </summary>
-    Task<IReadOnlyList<(WinImageSource Frame, int DelayMs)>?> TryLoadAnimatedFramesAsync(MediaRef media, CancellationToken ct = default);
+    AnimatedWebpPlayer? TryOpenAnimatedPlayer(MediaRef media);
 
     /// <summary>True when the media is an SVG (rendered via the platform vector source).</summary>
     bool IsSvg(MediaRef media);

@@ -148,6 +148,39 @@ public sealed class AnimatedWebpExtractorTests : IDisposable
     }
 
     [Fact]
+    public async Task Decoder_StreamsFramesAndReopensForLoop()
+    {
+        var webp = TryMakeAnimatedWebp("stream.webp");
+        if (webp is null) return; // FFmpeg natives unavailable.
+
+        var path = MediaRef.FromFile(webp).Path;
+        using (var decoder = AnimatedWebpDecoder.Open(path))
+        {
+            Assert.NotNull(decoder);
+            Assert.Equal(160, decoder!.FrameWidth);
+            Assert.Equal(120, decoder.FrameHeight);
+            var count = 0;
+            while (decoder.ReadNextFrame() is not null) count++;
+            Assert.True(count >= 2, $"expected an animation, got {count} frame(s)");
+        }
+
+        // A second open (the viewer's loop path) yields frames again.
+        using var reopened = AnimatedWebpDecoder.Open(path);
+        Assert.NotNull(reopened);
+        Assert.NotNull(reopened!.ReadNextFrame());
+    }
+
+    [Fact]
+    public void Decoder_StillWebp_OpenReturnsNull()
+    {
+        var webp = TryMakeStillWebp("still-stream.webp");
+        if (webp is null) return; // FFmpeg natives unavailable.
+
+        using var decoder = AnimatedWebpDecoder.Open(webp);
+        Assert.Null(decoder);
+    }
+
+    [Fact]
     public async Task TryExtractAsync_StillWebp_ReturnsNull()
     {
         var webp = TryMakeStillWebp("still.webp");

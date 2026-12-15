@@ -147,6 +147,18 @@ public static class ArchiveHelper
             yield break;
         }
 
+        // Uncompressed .tar and .rar have random-access container indexes;
+        // opening the archive object avoids a full forward-reader walk.
+        if (CanOpenDirectArchive(archivePath))
+        {
+            var direct = TryListViaArchiveFactory(archivePath, extensionFilter);
+            if (direct is not null)
+            {
+                foreach (var info in direct) yield return info;
+                yield break;
+            }
+        }
+
         using var fileStream = OpenArchiveFile(archivePath);
         using var reader = ReaderFactory.OpenReader(fileStream, new ReaderOptions { LeaveStreamOpen = true });
         while (reader.MoveToNextEntry())
@@ -212,6 +224,56 @@ public static class ArchiveHelper
     private static bool IsZipPath(string path) =>
         Path.GetExtension(path).Equals(".zip", StringComparison.OrdinalIgnoreCase);
 
+    private static bool CanOpenDirectArchive(string path)
+    {
+        var ext = Path.GetExtension(path);
+        return ext.Equals(".tar", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".rar", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Lists entries through SharpCompress' random-access archive view.
+    /// Returns null when the archive cannot be opened that way so the caller
+    /// can fall back to the streaming reader (e.g. solid / unusual RAR).
+    /// </summary>
+    private static List<ArchiveEntryInfo>? TryListViaArchiveFactory(
+        string archivePath,
+        HashSet<string>? extensionFilter)
+    {
+        try
+        {
+            using var fileStream = OpenArchiveFile(archivePath);
+            using var archive = ArchiveFactory.OpenArchive(
+                fileStream, new ReaderOptions { LeaveStreamOpen = true });
+            var result = new List<ArchiveEntryInfo>();
+            foreach (var entry in archive.Entries)
+            {
+                try
+                {
+                    if (entry.IsDirectory) continue;
+                    var key = entry.Key;
+                    if (string.IsNullOrEmpty(key)) continue;
+                    if (extensionFilter is not null &&
+                        !extensionFilter.Contains(Path.GetExtension(key)))
+                    {
+                        continue;
+                    }
+                    result.Add(new ArchiveEntryInfo(key, entry.Size));
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Trace.TraceError($"ArchiveHelper.ListEntries skipped entry in {archivePath}: {ex.Message}");
+                }
+            }
+            return result;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceWarning($"ArchiveHelper: random-access list failed for {archivePath}, using reader: {ex.Message}");
+            return null;
+        }
+    }
+
     /// <summary>
     /// Reads the given archive entry into memory and returns a seekable
     /// <see cref="MemoryStream"/> over the decompressed bytes. The caller
@@ -242,6 +304,13 @@ public static class ArchiveHelper
         if (IsZipPath(archivePath))
             return OpenZipEntryStream(archivePath, entryKey);
 
+        if (CanOpenDirectArchive(archivePath) &&
+            TryOpenEntryViaArchiveFactory(archivePath, entryKey, out var direct))
+        {
+            return direct ?? throw new FileNotFoundException(
+                $"Entry '{entryKey}' was not found in archive '{archivePath}'.");
+        }
+
         var fileStream = OpenArchiveFile(archivePath);
         try
         {
@@ -266,6 +335,56 @@ public static class ArchiveHelper
 
         throw new FileNotFoundException(
             $"Entry '{entryKey}' was not found in archive '{archivePath}'.");
+    }
+
+    /// <summary>
+    /// Opens one entry through SharpCompress' random-access archive view
+    /// without walking preceding entries. Returns false when the archive/entry
+    /// cannot be read that way (caller falls back to the streaming reader).
+    /// </summary>
+    private static bool TryOpenEntryViaArchiveFactory(
+        string archivePath, string entryKey, out MemoryStream? result)
+    {
+        result = null;
+        try
+        {
+            using var fileStream = OpenArchiveFile(archivePath);
+            using var archive = ArchiveFactory.OpenArchive(
+                fileStream, new ReaderOptions { LeaveStreamOpen = true });
+            var normalized = NormalizeEntryKey(entryKey);
+            IArchiveEntry? match = null;
+            foreach (var entry in archive.Entries)
+            {
+                if (entry.IsDirectory) continue;
+                var key = entry.Key;
+                if (string.IsNullOrEmpty(key)) continue;
+                if (string.Equals(key, entryKey, StringComparison.Ordinal) ||
+                    string.Equals(NormalizeEntryKey(key), normalized, StringComparison.Ordinal))
+                {
+                    match = entry;
+                    break;
+                }
+            }
+            if (match is null)
+            {
+                // Archive opened but the entry truly does not exist.
+                result = null;
+                return true;
+            }
+
+            using var entryStream = match.OpenEntryStream();
+            var memory = new MemoryStream();
+            entryStream.CopyTo(memory);
+            memory.Position = 0;
+            result = memory;
+            return true;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceWarning($"ArchiveHelper: random-access open failed for {archivePath}!{entryKey}, using reader: {ex.Message}");
+            result = null;
+            return false;
+        }
     }
 
     private static MemoryStream OpenZipEntryStream(string archivePath, string entryKey)

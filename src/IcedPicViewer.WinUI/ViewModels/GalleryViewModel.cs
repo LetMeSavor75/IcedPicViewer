@@ -237,6 +237,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     private DispatcherQueueTimer? _modifiedDebounceTimer;
     private readonly HashSet<string> _pendingModifiedPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _fileChangeGate = new(1, 1);
+    private bool _watcherRescanScheduled;
 
     // Files that the scanner encountered but could not read (e.g. a corrupt
     // .zip with a valid extension). The scanner is fire-and-forget for
@@ -1832,6 +1833,16 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     {
         if (DirectoryScanner.IsRecycleBin(info.Path)) return;
 
+        // Modified events for unrelated files (documents, temp files, …) are
+        // the most common watcher noise; only media and archive candidates
+        // can affect the gallery.
+        if (info.ChangeType == WatchChangeType.Modified
+            && !_imageLoader.IsSupportedFormat(info.Path)
+            && !ArchiveHelper.IsArchiveFileName(info.Path))
+        {
+            return;
+        }
+
         // Watcher callbacks run on a pool thread and can arrive in large
         // bursts (bulk copy / delete). Only enqueue the event and schedule a
         // single debounced UI drain — one dispatcher work item per burst
@@ -1961,6 +1972,12 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
                         if (info.OldPath is not null) modifiedPaths.Remove(info.OldPath);
                         await HandleRenamedAsync(info, token);
                         break;
+
+                    case WatchChangeType.Overflow:
+                        // The watcher lost events while its buffer overlapped;
+                        // rescan the current root to resync the whole gallery.
+                        RequestWatcherRescan();
+                        break;
                 }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -2046,10 +2063,42 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         _fileChangeTimer?.Stop();
         _modifiedDebounceTimer?.Stop();
         _pendingModifiedPaths.Clear();
+        _watcherRescanScheduled = false;
+    }
+
+    /// <summary>
+    /// Schedules one deferred full reload of the current folder (watcher
+    /// overflow or a directory-level structural change). The work is queued
+    /// on the dispatcher so the batch handler can finish and release its gate
+    /// before LoadDirectoryAsync replaces the watcher/CTS.
+    /// </summary>
+    private void RequestWatcherRescan()
+    {
+        if (_disposed || _watcherRescanScheduled) return;
+        var folder = FolderPath;
+        if (string.IsNullOrEmpty(folder)) return;
+        _watcherRescanScheduled = true;
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            _watcherRescanScheduled = false;
+            if (_disposed || string.IsNullOrEmpty(FolderPath)) return;
+            if (!string.Equals(FolderPath, folder, StringComparison.OrdinalIgnoreCase)) return;
+            _ = LoadDirectoryAsync(folder);
+        }))
+        {
+            _watcherRescanScheduled = false;
+        }
     }
 
     private async Task HandleCreatedAsync(FileChangeInfo info, CancellationToken token)
     {
+        if (Directory.Exists(info.Path))
+        {
+            // A folder appeared (moved in / copied in / renamed in): scan its
+            // subtree so its media joins the gallery without a full refresh.
+            await AddDirectorySourcesAsync(info.Path, token);
+            return;
+        }
         if (!File.Exists(info.Path)) return;
 
         if (ArchiveHelper.IsArchiveFileName(info.Path) && ArchiveHelper.IsArchive(info.Path))
@@ -2071,6 +2120,37 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         if (token.IsCancellationRequested) return;
         _metadataCache[media.ToString()] = (size, mtime);
         ScheduleViewRebuild();
+    }
+
+    private async Task AddDirectorySourcesAsync(string directory, CancellationToken token)
+    {
+        List<MediaRef> refs;
+        try
+        {
+            refs = await Task.Run(async () =>
+            {
+                var list = new List<MediaRef>();
+                await foreach (var media in _scanner.ScanAsync(
+                    directory, recursive: true, extensions: _imageLoader.SupportedMedia, ct: token))
+                {
+                    token.ThrowIfCancellationRequested();
+                    list.Add(media);
+                }
+                return list;
+            }, token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceError($"AddDirectorySourcesAsync error for {directory}: {ex.Message}");
+            return;
+        }
+        if (token.IsCancellationRequested) return;
+
+        if (AddSourcesToMaster(refs)) ScheduleViewRebuild();
     }
 
     /// <summary>
@@ -2201,10 +2281,41 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             }
             foreach (var m in _allSources)
             {
-                if (string.Equals(m.Path, info.Path, StringComparison.OrdinalIgnoreCase))
+                // Exact archive path (its entries share that Path) or any
+                // source under a deleted directory (prefix + separator, so
+                // "a" never matches "ab.jpg").
+                if (IsUnderDirectory(m.Path, info.Path))
                     ids.Add(m.ToString());
             }
         }
+    }
+
+    private static bool IsUnderDirectory(string path, string directory)
+    {
+        if (string.Equals(path, directory, StringComparison.OrdinalIgnoreCase)) return true;
+        if (path.Length <= directory.Length) return false;
+        if (!path.StartsWith(directory, StringComparison.OrdinalIgnoreCase)) return false;
+        var separator = path[directory.Length];
+        return separator == Path.DirectorySeparatorChar || separator == Path.AltDirectorySeparatorChar;
+    }
+
+    private bool HasSourcesStrictlyUnder(string directory)
+    {
+        lock (_remainingLock)
+        {
+            foreach (var media in _allSources)
+            {
+                var path = media.Path;
+                if (path.Length <= directory.Length) continue;
+                if (!path.StartsWith(directory, StringComparison.OrdinalIgnoreCase)) continue;
+                var separator = path[directory.Length];
+                if (separator == Path.DirectorySeparatorChar || separator == Path.AltDirectorySeparatorChar)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private async Task HandleModifiedAsync(FileChangeInfo info, CancellationToken token)
@@ -2232,8 +2343,20 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
 
     private async Task HandleRenamedAsync(FileChangeInfo info, CancellationToken token)
     {
+        if (info.OldPath == null) return;
+
+        // Renamed directory (e.g. replacing a folder in Explorer, or moving a
+        // folder out of the watched root): paths of all sources beneath it
+        // change, so resync the folder rather than leaving stale paths or
+        // treating the directory itself as a media file.
+        if (Directory.Exists(info.Path) || HasSourcesStrictlyUnder(info.OldPath))
+        {
+            RequestWatcherRescan();
+            return;
+        }
+
         // Archive renames: drop the old entries, re-add from the new path.
-        if (info.OldPath != null && ArchiveHelper.IsArchiveFileName(info.OldPath))
+        if (ArchiveHelper.IsArchiveFileName(info.OldPath))
         {
             List<string> oldIds;
             lock (_remainingLock)
@@ -2255,16 +2378,25 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (info.OldPath == null) return;
         // Same kind-aware lookup as HandleModified/HandleDeleted.
         var oldId = MediaRef.FromFile(info.OldPath, _imageLoader.GetKindForFile(info.OldPath)).ToString();
         var newMedia = MediaRef.FromFile(info.Path, _imageLoader.GetKindForFile(info.Path));
+        var newSupported = _imageLoader.IsSupportedFormat(info.Path);
 
         // Keep the same MediaItem instance when it is loaded (preserves state);
         // the remove/add pair refreshes the id index. Otherwise only the master
         // list changes and the debounced rebuild picks it up.
+        var oldKnown = false;
         if (_imageIndex.TryGetValue(oldId, out var renamedItem))
         {
+            oldKnown = true;
+            if (!newSupported)
+            {
+                RemoveSourcesByIds(new HashSet<string>(StringComparer.Ordinal) { oldId });
+                UpdateStatus();
+                ScheduleViewRebuild();
+                return;
+            }
             Items.Remove(renamedItem);   // index removal on OldPath
             renamedItem.UpdateMedia(newMedia);
             Items.Add(renamedItem);      // index insertion on NewPath
@@ -2273,6 +2405,41 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             renamedItem.FullImageIsNative = false;
             await LoadThumbnailAsync(renamedItem, token);
             if (token.IsCancellationRequested) return;
+        }
+        else
+        {
+            lock (_remainingLock)
+            {
+                oldKnown = _allSourceIds.Contains(oldId);
+            }
+        }
+
+        if (!oldKnown)
+        {
+            // Renamed from something we were not tracking (e.g. .txt → .jpg):
+            // treat a supported new path like a Created event.
+            if (!newSupported) return;
+            if (AddSourcesToMaster(new[] { newMedia }))
+            {
+                var (size, mtime) = await GetSourceMetadataAsync(newMedia, token);
+                if (token.IsCancellationRequested) return;
+                _metadataCache[newMedia.ToString()] = (size, mtime);
+                ScheduleViewRebuild();
+            }
+            else
+            {
+                UpdateStatus();
+            }
+            return;
+        }
+
+        if (!newSupported)
+        {
+            // Renamed to an unsupported extension: it leaves the gallery.
+            RemoveSourcesByIds(new HashSet<string>(StringComparer.Ordinal) { oldId });
+            UpdateStatus();
+            ScheduleViewRebuild();
+            return;
         }
 
         lock (_remainingLock)

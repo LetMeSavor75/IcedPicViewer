@@ -11,7 +11,12 @@ public enum WatchChangeType
     Created,
     Deleted,
     Renamed,
-    Modified
+    Modified,
+    /// <summary>
+    /// The watcher's internal buffer overflowed / failed and was restarted;
+    /// events were lost, so the consumer should perform a full refresh.
+    /// </summary>
+    Overflow
 }
 
 public interface IDirectoryScanner

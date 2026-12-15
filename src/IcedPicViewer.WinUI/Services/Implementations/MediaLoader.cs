@@ -267,45 +267,30 @@ public class MediaLoader : IMediaLoader
     }
 
     /// <summary>
-    /// Animated WebP frames for the viewer's own frame clock. The platform
-    /// imaging stack (WIC + XAML) serves WebP as a still — verified
-    /// 2026-10-14 — so animated files are decoded through FFmpeg
-    /// (<see cref="AnimatedWebpExtractor"/>) and each frame is wrapped as a
-    /// ready-to-display <see cref="SoftwareBitmapSource"/>. Returns null for
-    /// still images / unsupported paths; callers keep the static image.
-    /// Must be awaited on the UI thread (SoftwareBitmapSource creation).
+    /// Creates a lazy streaming player for an animated WebP regular file.
+    /// The platform imaging stack (WIC + XAML) serves WebP as a still —
+    /// verified 2026-10-14 — so animated files are decoded through FFmpeg
+    /// (<see cref="AnimatedWebpDecoder"/>) on demand with a small prefetch
+    /// window instead of decoding every frame up front. Returns null for
+    /// still images / archive entries / missing files; callers keep the
+    /// static image. Must be called on the UI thread because the player
+    /// creates <see cref="SoftwareBitmapSource"/> instances there.
     /// </summary>
-    public async Task<IReadOnlyList<(WinImageSource Frame, int DelayMs)>?> TryLoadAnimatedFramesAsync(
-        MediaRef media, CancellationToken ct = default)
+    public AnimatedWebpPlayer? TryOpenAnimatedPlayer(MediaRef media)
     {
         try
         {
-            var name = media.ArchiveEntry ?? media.Path;
-            if (!name.EndsWith(".webp", StringComparison.OrdinalIgnoreCase))
-                return null;
-
-            var frames = await AnimatedWebpExtractor.TryExtractAsync(media, ct);
-            if (frames is null || frames.Count < 2) return null;
-
-            var sources = new List<(WinImageSource, int)>(frames.Count);
-            foreach (var frame in frames)
-            {
-                ct.ThrowIfCancellationRequested();
-                var bitmap = CreateSoftwareBitmap(frame.Bgra, frame.Width, frame.Height);
-                if (bitmap is null) continue;
-                var source = new SoftwareBitmapSource();
-                await source.SetBitmapAsync(bitmap);
-                sources.Add((source, frame.DelayMs));
-            }
-            return sources.Count >= 2 ? sources : null;
+            if (media.IsInArchive) return null;
+            var path = media.Path;
+            if (!path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase)) return null;
+            if (!File.Exists(path)) return null;
+            // Cheap RIFF chunk check so still WebPs never create a player.
+            if (!AnimatedWebpDecoder.IsAnimatedWebpFile(path)) return null;
+            return new AnimatedWebpPlayer(path);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            return null;
-        }
-        catch (Exception ex)
-        {
-            Trace.TraceError($"TryLoadAnimatedFramesAsync error for {media}: {ex.Message}");
+            Trace.TraceError($"TryOpenAnimatedPlayer error for {media}: {ex.Message}");
             return null;
         }
     }

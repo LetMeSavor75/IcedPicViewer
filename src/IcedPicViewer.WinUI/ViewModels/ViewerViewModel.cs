@@ -432,17 +432,16 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     // Animated WebP frame clock.
     //
     // The platform imaging stack serves WebP as a still (verified
-    // 2026-10-14), so the viewer plays animated WebP itself: frames are
-    // decoded once through FFmpeg (MediaLoader.TryLoadAnimatedFramesAsync),
-    // cached for the current item, and swapped on DisplayImage with each
-    // frame's own delay. Navigating to another item drops the decoded frames
-    // entirely so a large animation is not kept alive for the rest of the
-    // viewer session (the same item reloaded reuses them).
+    // 2026-10-14), so the viewer plays animated WebP itself through a lazy
+    // streaming FFmpeg player (AnimatedWebpPlayer): a small prefetch window
+    // (~4 frames) instead of decoding every frame up front, looping by
+    // reopening the stream ahead of the consumer. Navigating to another item
+    // disposes the player and drops its prefetched frames.
     // ----------------------------------------------------------------
     private DispatcherQueueTimer? _webpAnimTimer;
-    private IReadOnlyList<(WinImageSource Frame, int DelayMs)>? _webpFrames;
-    private MediaItem? _webpFramesOwner;
-    private int _webpFrameIndex;
+    private CancellationTokenSource? _webpAnimCts;
+    private AnimatedWebpPlayer? _webpPlayer;
+    private int _webpAnimGeneration;
 
     private DispatcherQueueTimer CreateWebpTimer()
     {
@@ -452,80 +451,120 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         return timer;
     }
 
-    private void OnWebpAnimTick(DispatcherQueueTimer sender, object args) => ShowNextWebpFrame();
+    private void OnWebpAnimTick(DispatcherQueueTimer sender, object args)
+    {
+        _ = ShowNextWebpFrameAsync();
+    }
 
     /// <summary>
-    /// Starts (or restarts) the frame clock for <paramref name="item"/> when
-    /// it is an animated WebP. All other items are a no-op. Safe to call on
-    /// every load: the current item's decoded frames are reused.
+    /// Starts the streaming frame clock for <paramref name="item"/> when it
+    /// is an animated WebP. All other items clear any previous animation.
     /// </summary>
     private async Task StartWebpAnimationAsync(MediaItem item, CancellationToken ct)
     {
-        var name = item.Media.ArchiveEntry ?? item.Media.Path;
-        var isWebp = name.EndsWith(".webp", StringComparison.OrdinalIgnoreCase);
-
-        // Same item as last time (typical back-navigation): restart the
-        // clock on the cached frames without decoding again.
-        if (_webpFrames is not null && ReferenceEquals(_webpFramesOwner, item))
-        {
-            if (!isWebp) return;
-            _webpFrameIndex = 0;
-            ShowNextWebpFrame();
-            return;
-        }
-
-        // Different item: drop the previous item's frames so a large
-        // animation is not kept alive after navigating away.
         ClearWebpAnimation();
-        if (!isWebp) return;
 
-        IReadOnlyList<(WinImageSource Frame, int DelayMs)>? frames;
+        var name = item.Media.ArchiveEntry ?? item.Media.Path;
+        if (!name.EndsWith(".webp", StringComparison.OrdinalIgnoreCase)) return;
+
+        AnimatedWebpPlayer? player;
         try
         {
-            frames = await _imageLoader.TryLoadAnimatedFramesAsync(item.Media, ct);
+            player = _imageLoader.TryOpenAnimatedPlayer(item.Media);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceError($"StartWebpAnimationAsync open error: {ex.Message}");
+            return;
+        }
+        if (player is null) return;
+
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var generation = ++_webpAnimGeneration;
+        _webpAnimCts = cts;
+        try
+        {
+            var first = await player.NextAsync(cts.Token);
+            if (first is null || cts.IsCancellationRequested || generation != _webpAnimGeneration
+                || !ReferenceEquals(SelectedItem, item))
+            {
+                player.Dispose();
+                if (ReferenceEquals(_webpAnimCts, cts))
+                {
+                    _webpAnimCts = null;
+                    cts.Dispose();
+                }
+                return;
+            }
+
+            _webpPlayer = player;
+            DisplayImage = first.Value.Frame;
+            _webpAnimTimer ??= CreateWebpTimer();
+            _webpAnimTimer.Interval = TimeSpan.FromMilliseconds(first.Value.DelayMs);
+            _webpAnimTimer.Start();
         }
         catch (OperationCanceledException)
         {
-            return;
+            player.Dispose();
+            if (ReferenceEquals(_webpAnimCts, cts))
+            {
+                _webpAnimCts = null;
+                cts.Dispose();
+            }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Trace.TraceError($"StartWebpAnimationAsync error: {ex.Message}");
-            return;
+            player.Dispose();
+            if (ReferenceEquals(_webpAnimCts, cts))
+            {
+                _webpAnimCts = null;
+                cts.Dispose();
+            }
         }
-
-        if (frames is null || frames.Count < 2) return;
-        if (ct.IsCancellationRequested || !ReferenceEquals(SelectedItem, item)) return;
-
-        _webpFrames = frames;
-        _webpFramesOwner = item;
-        _webpFrameIndex = 0;
-        ShowNextWebpFrame();
     }
 
     /// <summary>
-    /// Shows the next frame immediately and re-arms the clock with that
+    /// Fetches the next prefetched frame and re-arms the clock with that
     /// frame's delay (per-frame delays vary; a one-shot timer mirrors them
     /// exactly instead of quantising to a fixed tick).
     /// </summary>
-    private void ShowNextWebpFrame()
+    private async Task ShowNextWebpFrameAsync()
     {
-        if (_webpFrames is null || _webpFrames.Count < 2) return;
-        if (_webpFrameIndex >= _webpFrames.Count) _webpFrameIndex = 0;
+        var player = _webpPlayer;
+        var cts = _webpAnimCts;
+        if (player is null || cts is null) return;
+        var generation = _webpAnimGeneration;
 
-        var (frame, delayMs) = _webpFrames[_webpFrameIndex];
-        DisplayImage = frame;
-        _webpFrameIndex = (_webpFrameIndex + 1) % _webpFrames.Count;
+        try
+        {
+            var next = await player.NextAsync(cts.Token);
+            if (next is null)
+            {
+                _webpAnimTimer?.Stop();
+                return;
+            }
+            if (cts.IsCancellationRequested || generation != _webpAnimGeneration
+                || !ReferenceEquals(_webpPlayer, player))
+            {
+                return;
+            }
 
-        _webpAnimTimer ??= CreateWebpTimer();
-        _webpAnimTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
-        _webpAnimTimer.Start();
+            DisplayImage = next.Value.Frame;
+            _webpAnimTimer ??= CreateWebpTimer();
+            _webpAnimTimer.Interval = TimeSpan.FromMilliseconds(next.Value.DelayMs);
+            _webpAnimTimer.Start();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceError($"ShowNextWebpFrameAsync error: {ex.Message}");
+        }
     }
 
-    /// <summary>
-    /// Stops the clock but keeps the decoded frames (the same item may come
-    /// back); <see cref="ClearWebpAnimation"/> drops the frames entirely.
-    /// </summary>
+    /// <summary>Stops the frame clock (the stream stays alive for resume/reload).</summary>
     private void StopWebpAnimation()
     {
         _webpAnimTimer?.Stop();
@@ -533,10 +572,15 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
     private void ClearWebpAnimation()
     {
+        _webpAnimGeneration++;
         _webpAnimTimer?.Stop();
-        _webpFrames = null;
-        _webpFramesOwner = null;
-        _webpFrameIndex = 0;
+        var cts = _webpAnimCts;
+        _webpAnimCts = null;
+        cts?.Cancel();
+        cts?.Dispose();
+        var player = _webpPlayer;
+        _webpPlayer = null;
+        player?.Dispose();
     }
 
     // ----------------------------------------------------------------
