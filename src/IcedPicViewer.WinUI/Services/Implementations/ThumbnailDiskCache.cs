@@ -65,8 +65,10 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     /// thumbnails whose width is not a multiple of 8 are sheared).</para>
     /// <para>v3: thumbnails are stored losslessly (PNG) for every source kind;
     /// v2 stored .jpg/.bmp thumbnails as JPEG.</para>
+    /// <para>v4: the container header (v2) also persists the video codec/audio
+    /// facts so disk-cache hits populate VideoItem.Codec without a metadata open.</para>
     /// </summary>
-    private const int GenerationVersion = 3;
+    private const int GenerationVersion = 4;
 
     /// <summary>
     /// How many PNG encodes may run at once. Each one is CPU-bound, so this is a
@@ -178,23 +180,37 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
             var file = PathFor(media, maxSize, token.Value);
             if (!File.Exists(file)) return null;
 
-            var bytes = await File.ReadAllBytesAsync(file, ct).ConfigureAwait(false);
-            using var container = new MemoryStream(bytes);
-            if (!ThumbnailCacheFile.TryRead(container, out var header, out var payload))
+            // Parse the framed file straight from a FileStream on a worker
+            // thread (one copy into the payload buffer instead of read-all +
+            // MemoryStream + second copy).
+            var parsed = await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                using var stream = new FileStream(
+                    file, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    bufferSize: 64 * 1024, FileOptions.Asynchronous);
+                if (!ThumbnailCacheFile.TryRead(stream, out var h, out var p))
+                    return (Ok: false, Header: default(ThumbnailCacheHeader), Payload: Array.Empty<byte>());
+                return (Ok: true, Header: h, Payload: p);
+            }, ct).ConfigureAwait(false);
+            if (!parsed.Ok)
             {
                 // Corrupt entry: drop it so the next run doesn't pay again.
                 TryDelete(file);
                 return null;
             }
 
-            var bitmap = await DecodeAsync(payload, ct).ConfigureAwait(false);
+            var header = parsed.Header;
+            var bitmap = await DecodeAsync(parsed.Payload, ct).ConfigureAwait(false);
             if (bitmap is null) return null;
 
             // The entry is valid and about to be used: mark it as recently used
             // so the sweep's oldest-first ordering behaves like an LRU.
             TouchIfStale(file);
 
-            return new CachedThumb(bitmap, header.OriginalWidth, header.OriginalHeight, header.Duration);
+            return new CachedThumb(
+                bitmap, header.OriginalWidth, header.OriginalHeight,
+                header.Duration, header.VideoCodec, header.HasAudio);
         }
         catch (OperationCanceledException)
         {
@@ -235,7 +251,8 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
                 token.Value.Size,
                 token.Value.Ticks,
                 new ThumbnailCacheHeader(
-                    thumb.OriginalWidth, thumb.OriginalHeight, thumb.Duration, ThumbnailImageFormat.Png),
+                    thumb.OriginalWidth, thumb.OriginalHeight, thumb.Duration, ThumbnailImageFormat.Png,
+                    thumb.VideoCodec, thumb.HasAudio),
                 Volatile.Read(ref _clearEpoch),
                 copy);
 

@@ -382,12 +382,10 @@ public class MediaLoader : IMediaLoader
     private static async Task<InMemoryRandomAccessStream> CreateMemoryStreamAsync(byte[] bytes)
     {
         var stream = new InMemoryRandomAccessStream();
-        using (var writer = new DataWriter(stream.GetOutputStreamAt(0)))
-        {
-            writer.WriteBytes(bytes);
-            await writer.StoreAsync();
-            writer.DetachStream();
-        }
+        // Write the buffer straight into the stream (bytes.AsBuffer() wraps
+        // the managed array without copying) instead of staging through a
+        // DataWriter, which copied the payload into its own buffer first.
+        await stream.WriteAsync(bytes.AsBuffer());
         stream.Seek(0);
         return stream;
     }

@@ -1287,12 +1287,12 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         var missing = list.Where(m => !_metadataCache.ContainsKey(m.ToString())).ToList();
         if (missing.Count == 0) return;
 
-        await Task.Run(async () =>
+        await Task.Run(() =>
         {
             foreach (var media in missing)
             {
                 ct.ThrowIfCancellationRequested();
-                var (size, mtime) = await GetSourceMetadataAsync(media, ct).ConfigureAwait(false);
+                var (size, mtime) = GetSourceMetadata(media);
                 _metadataCache[media.ToString()] = (size, mtime);
             }
         }, ct).ConfigureAwait(false);
@@ -1622,17 +1622,33 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             CanLoadMore = _remainingSources.Count > 0;
         }
 
-        // FileInfo (or archive entry size) then add
-        // placeholders immediately. Oriented W×H / duration arrive with
-        // the thumbnail — no extra BitmapDecoder / FFmpeg open first.
-        var created = new List<MediaItem>(batch.Count);
-        foreach (var media in batch)
+        // FileInfo (or archive entry size) then add placeholders immediately.
+        // Oriented W×H / duration arrive with the thumbnail — no extra
+        // BitmapDecoder / FFmpeg open first. The metadata pass runs on a
+        // worker thread: for loose files FileInfo stat is synchronous, and
+        // doing 30–200 of them inline on the UI thread stalls the page fill
+        // (very noticeable on slow/network drives).
+        List<MediaItem> created;
+        try
         {
-            if (ct.IsCancellationRequested) return;
-            var (size, mtime) = await GetSourceMetadataAsync(media, ct);
-            _metadataCache[media.ToString()] = (size, mtime);
-            created.Add(CreatePlaceholderItem(media, size, mtime));
+            created = await Task.Run(() =>
+            {
+                var list = new List<MediaItem>(batch.Count);
+                foreach (var media in batch)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var (size, mtime) = GetSourceMetadata(media);
+                    _metadataCache[media.ToString()] = (size, mtime);
+                    list.Add(CreatePlaceholderItem(media, size, mtime));
+                }
+                return list;
+            }, ct);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (ct.IsCancellationRequested) return;
 
         await RunOnUiAsync(() =>
         {
@@ -1699,31 +1715,35 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
     /// exposed by SharpCompress and is uninteresting for cache invalidation
     /// when the archive file itself is the media of truth).
     /// </summary>
-    private static Task<(long Size, DateTime ModifiedTime)> GetSourceMetadataAsync(MediaRef media, CancellationToken ct)
+    private static (long Size, DateTime ModifiedTime) GetSourceMetadata(MediaRef media)
     {
         if (!media.IsInArchive)
         {
             var info = new FileInfo(media.Path);
-            return Task.FromResult(
-                (info.Exists ? info.Length : 0L,
-                 info.Exists ? info.LastWriteTime : DateTime.MinValue));
+            return (info.Exists ? info.Length : 0L,
+                    info.Exists ? info.LastWriteTime : DateTime.MinValue);
         }
 
-        return Task.Run(() =>
+        try
         {
-            try
-            {
-                var archiveInfo = new FileInfo(media.Path);
-                var size = ArchiveHelper.GetEntryUncompressedSize(media.Path, media.ArchiveEntry!);
-                return (size, archiveInfo.Exists ? archiveInfo.LastWriteTime : DateTime.MinValue);
-            }
-            catch (Exception ex)
-            {
-                Trace.TraceError($"GetSourceMetadataAsync archive error for {media}: {ex.Message}");
-            }
+            var archiveInfo = new FileInfo(media.Path);
+            var size = ArchiveHelper.GetEntryUncompressedSize(media.Path, media.ArchiveEntry!);
+            return (size, archiveInfo.Exists ? archiveInfo.LastWriteTime : DateTime.MinValue);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceError($"GetSourceMetadata archive error for {media}: {ex.Message}");
             return (0L, DateTime.MinValue);
-        }, ct);
+        }
     }
+
+    /// <summary>
+    /// Async wrapper for the watcher paths (which run on the UI thread): the
+    /// FileInfo/archive stat goes to a worker thread instead of blocking the
+    /// dispatcher for every file in a bulk-copy burst.
+    /// </summary>
+    private static Task<(long Size, DateTime ModifiedTime)> GetSourceMetadataAsync(MediaRef media, CancellationToken ct)
+        => Task.Run(() => GetSourceMetadata(media), ct);
 
     /// <summary>
     /// Status bar after settle / Load More / watcher mutations.

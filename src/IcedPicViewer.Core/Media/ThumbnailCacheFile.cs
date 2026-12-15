@@ -21,16 +21,28 @@ public enum ThumbnailImageFormat : byte
 /// <param name="OriginalHeight">Oriented original height in pixels (0 when unknown).</param>
 /// <param name="Duration">Video duration; null for images.</param>
 /// <param name="Format">How <c>Payload</c> is encoded.</param>
+/// <param name="VideoCodec">FFmpeg codec short name for videos; null/empty for images.</param>
+/// <param name="HasAudio">Whether a video carries an audio stream.</param>
 public readonly record struct ThumbnailCacheHeader(
     int OriginalWidth,
     int OriginalHeight,
     TimeSpan? Duration,
-    ThumbnailImageFormat Format);
+    ThumbnailImageFormat Format,
+    string? VideoCodec = null,
+    bool HasAudio = false);
 
 /// <summary>
-/// Little binary container for one persisted thumbnail:
+/// Little binary container for one persisted thumbnail (v2):
 /// <c>magic(4) | version(int) | width(int) | height(int) | durationTicks(long,
-/// -1 = none) | format(byte) | payloadLength(int) | payload</c>.
+/// -1 = none) | format(byte) | codecLength(int) | codec(UTF8) | hasAudio(byte) |
+/// payloadLength(int) | payload</c>.
+///
+/// <para>
+/// v2 adds the video codec/audio facts so a disk-cache hit can populate
+/// <c>VideoItem.Codec</c> and the first Play does not need a second FFmpeg
+/// metadata open (for archive videos that open also re-extracts the entry).
+/// v1 files fail the version check and are treated as a cache miss.
+/// </para>
 ///
 /// <para>
 /// Pure (no WIC): the WinUI disk cache owns the image encode/decode and uses
@@ -40,8 +52,9 @@ public readonly record struct ThumbnailCacheHeader(
 public static class ThumbnailCacheFile
 {
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("IPVT");
-    public const int Version = 1;
+    public const int Version = 2;
     private const int MaxPayloadBytes = 256 * 1024 * 1024;
+    private const int MaxCodecBytes = 128;
 
     public static void Write(Stream stream, in ThumbnailCacheHeader header, byte[] payload)
     {
@@ -54,6 +67,18 @@ public static class ThumbnailCacheFile
         WriteInt32(stream, header.OriginalHeight);
         WriteInt64(stream, header.Duration?.Ticks ?? -1L);
         stream.WriteByte((byte)header.Format);
+
+        var codecBytes = string.IsNullOrEmpty(header.VideoCodec)
+            ? Array.Empty<byte>()
+            : Encoding.UTF8.GetBytes(header.VideoCodec);
+        if (codecBytes.Length > MaxCodecBytes)
+        {
+            codecBytes = Array.Empty<byte>();
+        }
+        WriteInt32(stream, codecBytes.Length);
+        if (codecBytes.Length > 0) stream.Write(codecBytes);
+        stream.WriteByte(header.HasAudio ? (byte)1 : (byte)0);
+
         WriteInt32(stream, payload.Length);
         stream.Write(payload);
     }
@@ -79,6 +104,19 @@ public static class ThumbnailCacheFile
             var height = ReadInt32(stream);
             var durationTicks = ReadInt64(stream);
             var format = (ThumbnailImageFormat)stream.ReadByte();
+            var codecLength = ReadInt32(stream);
+            if (codecLength < 0 || codecLength > MaxCodecBytes) return false;
+            string? codec = null;
+            if (codecLength > 0)
+            {
+                var codecBytes = new byte[codecLength];
+                if (!ReadExactly(stream, codecBytes)) return false;
+                var decoded = Encoding.UTF8.GetString(codecBytes);
+                codec = decoded.Length > 0 ? decoded : null;
+            }
+            var audioByte = stream.ReadByte();
+            if (audioByte is not (0 or 1)) return false;
+            var hasAudio = audioByte == 1;
             var length = ReadInt32(stream);
 
             if (length < 0 || length > MaxPayloadBytes) return false;
@@ -92,7 +130,9 @@ public static class ThumbnailCacheFile
                 width,
                 height,
                 durationTicks >= 0 ? TimeSpan.FromTicks(durationTicks) : null,
-                format);
+                format,
+                codec,
+                hasAudio);
             payload = bytes;
             return true;
         }

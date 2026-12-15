@@ -833,7 +833,11 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
             }
         }
 
-        TimeText.Text = $"{FormatTime(pos)} / {FormatTime(dur)}";
+        var timeText = $"{FormatTime(pos)} / {FormatTime(dur)}";
+        if (!string.Equals(TimeText.Text, timeText, StringComparison.Ordinal))
+        {
+            TimeText.Text = timeText;
+        }
 
         // Update the play/pause glyph to match the current playback
         // state. Doing it from the timer (rather than a state-change
@@ -841,7 +845,11 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
         // any pause/play transition regardless of the trigger
         // (Space, transport controls, our own button, MediaEnded).
         var isPlaying = player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing;
-        PlayPauseGlyph.Glyph = isPlaying ? "\uE769" /* Pause */ : "\uE768" /* Play */;
+        var glyph = isPlaying ? "\uE769" /* Pause */ : "\uE768" /* Play */;
+        if (!string.Equals(PlayPauseGlyph.Glyph, glyph, StringComparison.Ordinal))
+        {
+            PlayPauseGlyph.Glyph = glyph;
+        }
     }
 
     private static string FormatTime(TimeSpan t)
