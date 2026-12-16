@@ -140,6 +140,7 @@ FFmpeg 拉取产物在 `src/native/ffmpeg/win-x64/`（**不进 git**）。
 
 当前版本以仓库根 `Directory.Build.props` 的 `<Version>` 为准（解决方案级单一来源，全工程继承）；完整历史见 `CHANGELOG.md`。
 
+- **v0.32.0** - 查看器窗口放大/全屏自适应重解码与 1:1→Fit 内存回收；Watcher 目录重命名原地改写保留滚动；动图 WebP 大帧预取字节预算（详见 `CHANGELOG.md`）
 - **v0.31.0** - MKV / MOV / AVI 先尝试 Media Foundation 直读，失败异步回退 remux；归档视频解压临时文件跨缩略图/元数据/播放复用（详见 `CHANGELOG.md`）
 - **v0.30.0** - 扫描器有界并发与元数据随行；7z 支持与 RAR 真实样本回归；GitHub Actions CI；死接口清理与缩略图缓存解码去拷贝（详见 `CHANGELOG.md`）
 - **v0.29.0** - 动图 WebP 流式懒解码；FileWatcher 子树增删/重命名与溢出重扫；TAR/RAR 随机访问（详见 `CHANGELOG.md`）

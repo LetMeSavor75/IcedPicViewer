@@ -1,5 +1,14 @@
 # 更新日志
 
+## v0.32.0 (2026-12-16)
+
+**主题：查看器自适应重解码与内存回收、Watcher 目录重命名原地改写、动图 WebP 大帧预取预算**
+
+- **查看器自适应重解码与内存回收**：`MediaItem` 新增 `FullImageDecodedMaxSize` 记录 Fit 封顶解码的 target max edge；`ShouldReuseFullImageCache` 在 Fit 下只复用 native 或 decodedMax ≥ 新 target 的缓存。`ViewerView` 页面 `SizeChanged` 300 ms 防抖后调用 `RefreshFitDecodeForViewport`，窗口拖大 / 进入全屏时按新尺寸后台重解码升级。`1:1 → Fit` 时若缓存仍是超大 native 位图，则 `forceReload` 重解码到 Fit 尺寸，并在下一 dispatcher tick 执行非紧凑强制 GC 回收旧 native `SoftwareBitmap`。实测 6000×4000 JPG 1:1→Fit private 约 412 MB → 约 305 MB；`GalleryMetrics.ThumbMaxEdge = 768` 未变。
+- **Watcher 目录重命名原地改写**：目录 Renamed 且新目录仍在 watch root 内时，按旧/新路径前缀原地改写 `_allSources` / `_remainingSources` / `_metadataCache` 及已加载 `Items` 的路径、ID、`_imageIndex` / `_loadedItemIds`，保留已加载项、缩略图、FullImage 与滚动位置；目录移出 root 时仅移除旧子树，移入时扫描新子树，无法原地改写才回退全量重扫。实测子目录重命名后 5 张卡片保留且可正常打开；批量创建 3000 文件压力下保持响应、首屏正常刷新、无 `crash.log`。
+- **动图 WebP 大帧预取预算**：`AnimatedWebpPlayer` 预取同时受 `PrefetchFrames = 4` 与 `MaxPrefetchBytes = 24 MB` 约束（1920×1080 实际约预取 2 帧，小图仍可 4 帧），并在 `SetBitmapAsync` 后立即 `Dispose()` `SoftwareBitmap`。1920×1080 40 帧动画 WebP 压测峰值 private 约 871–961 MB 降至约 302–309 MB 且播放 6 秒稳定。
+- **验证**：Release solution 构建 0/0；Debug 构建 0/0；Core 测试 219/219；`AGENTS.md` 已同步自适应解码、Watcher 重命名、WebP 预取/Dispose 约定。
+
 ## v0.31.0 (2026-12-16)
 
 **主题：MKV / MOV / AVI 直读优先、归档视频解压缓存**
