@@ -10,6 +10,12 @@
 
 协作约定与定稿架构见 `AGENTS.md`。
 
+## 1.0 能力总览
+
+1.0 是 IcedPicViewer 的首个稳定里程碑：面向 Windows 11 x64 的本地图片 / 视频 / 压缩包浏览器。图库采用 3 列无限高度瀑布流，边扫边灌、缩略图 768 边缘无损磁盘缓存，支持 ZIP / RAR / 7z / TAR 内媒体展平；查看器提供 Fit / 1:1、幻灯片、GIF / WebP / SVG 动图与矢量查看、另存为、删除到回收站、视频硬件优先播放（Media Foundation 直读，失败回退 remux / LibVLC 软渲染），并记忆窗口几何与偏好设置。
+
+稳定性与性能基线：Core 219 项测试 + GitHub Actions CI；Release / Debug 构建 0 warnings / 0 errors；扫描器有界并发与元数据随行；FileSystemWatcher 子树增删改名 / 溢出重扫；归档随机访问与视频解压缓存；查看器自适应重解码与 1:1→Fit 内存回收；已在 Win11 真机回归大目录、归档、动图、视频播放 / 关闭与 3000 文件 watcher 压测。
+
 ## 功能（产品能力）
 
 - 打开文件夹 → 递归扫描；**ZIP / RAR / 7z / tar.\*** 内媒体展平进同一瀑布流
@@ -32,7 +38,7 @@
 | 图片解码 | WIC |
 | 视频播放 | `MediaPlayerElement`（系统编解码；MKV / MOV / AVI 先尝试直读，失败再 FFmpeg remux；其他非 MP4 容器 remux）；LibVLC 软渲染回退（`VlcImageSurface`） |
 | 键盘全局路径 | `WH_KEYBOARD` hook（见 `AGENTS.md`） |
-| 动图 GIF / WebP | GIF：平台原生动画器；WebP：平台栈只出静帧（实测）→ 查看器自绘帧时钟（FFmpeg 逐帧流式解码，有界预取 4 帧） |
+| 动图 GIF / WebP | GIF：平台原生动画器；WebP：平台栈只出静帧（实测）→ 查看器自绘帧时钟（FFmpeg 逐帧流式解码，有界预取最多 4 帧且 ≤24 MB） |
 
 ### 支持的格式（诚实版）
 
@@ -45,6 +51,14 @@
 | **压缩包内媒体** | `.zip` `.rar` `.7z` `.tar` `.tgz` / `tar.gz` 等 | ZIP 直读；TAR / RAR / 7z 随机访问（solid RAR 自动回退流式）；压缩 tar 流式读取（SharpCompress） |
 
 扩展名清单以 `IcedPicViewer.Core` 的 `MediaCatalog` / `ArchiveHelper` 为准。
+
+### 已知限制（1.0）
+
+- 视频播放优先走系统 Media Foundation；具体编码/容器支持取决于系统组件，缺失解码器时按现有策略回退 remux 或 LibVLC 软渲染，仍可能无法播放。
+- `.tar.gz` / `.tgz` / `.tar.bz2` / `.tar.xz` / `.tar.zst` 等压缩 tar 只能流式顺序读取，无法随机访问条目；连续查看靠后的条目可能每次都需要从头解压。
+- `.heic` / `.avif` 会被扫描进入列表，但需系统 / 商店安装 HEIF / AV1 扩展才能解码。
+- 压缩包内媒体不可删除（可用“另存为”单独解出）；不自动打开上次目录（设计选择）。
+- 纯本地运行：不做网络串流、不内置自动更新、不提供 MSIX 安装包（通过 `run-release` 复制部署）。
 
 ## 操作指南
 
@@ -136,10 +150,24 @@ $env:IPV_FIRSTCHANCE_LOG='1'
 
 FFmpeg 拉取产物在 `src/native/ffmpeg/win-x64/`（**不进 git**）。
 
+### 数据与升级兼容（1.0）
+
+- 数据目录固定为 `<exe>\Data\`（可用 `IPV_DATA_DIR` 覆盖）；从旧版本升级到 1.0 会保留 `settings.json`、`window_settings.txt`、最近文件夹等状态，`run-release` 复制部署时保留已有 `Data`。
+- `settings.json` 为向后 / 向前兼容的扁平 JSON：旧文件缺少的新字段使用代码默认值，未知字段由 `System.Text.Json` 忽略；手改越界的 `SlideshowInterval` / `VideoVolume` 在加载时 clamp；损坏 / 无法读取时回退默认值并保留原文件便于恢复（删除该文件可恢复默认设置）。
+- 历史 `%LOCALAPPDATA%\IcedPicViewer` 的 `settings.json` / `window_settings.txt` 仅在首次启动通过 `.migrated-from-localappdata` 标记迁移一次，缓存不迁移。
+- `ThumbCache\`、`ScanCache\`、`TempVideo\` 都是可安全删除的派生缓存：缩略图磁盘缓存带 `GenerationVersion` 与源 `(size, mtime)` 校验，旧代数不会误用；扫描缓存当前默认关闭（opt-in）并带版本 / 校验头；临时视频文件启动时清理；1.0 不依赖任何旧缓存格式。
+
 ## 版本
 
 当前版本以仓库根 `Directory.Build.props` 的 `<Version>` 为准（解决方案级单一来源，全工程继承）；完整历史见 `CHANGELOG.md`。
 
+### 版本号约定（1.0 起）
+
+- `1.0.x`：bug 修复、性能优化与小体验改进，不改变设置 / 缓存 / 使用方式兼容约定；
+- `1.1.0`、`1.2.0`…：新增功能，保持现有数据与使用方式兼容；
+- 仅在确有破坏性变更（需要用户手动迁移或不兼容旧数据）时才升主版本 `2.0.0`。
+
+- **v1.0.0** - 首个 1.0 稳定版：1.0 能力总览、已知限制、数据与升级兼容说明、版本号约定（详见 `CHANGELOG.md`）
 - **v0.32.0** - 查看器窗口放大/全屏自适应重解码与 1:1→Fit 内存回收；Watcher 目录重命名原地改写保留滚动；动图 WebP 大帧预取字节预算（详见 `CHANGELOG.md`）
 - **v0.31.0** - MKV / MOV / AVI 先尝试 Media Foundation 直读，失败异步回退 remux；归档视频解压临时文件跨缩略图/元数据/播放复用（详见 `CHANGELOG.md`）
 - **v0.30.0** - 扫描器有界并发与元数据随行；7z 支持与 RAR 真实样本回归；GitHub Actions CI；死接口清理与缩略图缓存解码去拷贝（详见 `CHANGELOG.md`）

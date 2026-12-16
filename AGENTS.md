@@ -91,6 +91,8 @@ dotnet test IcedPicViewer.slnx -c Debug
 4. **提交**（中文，含版本号与内容摘要）并推送 `origin master`；
 5. **远端发布**：`gh release create vX.Y.Z --title "…" --notes "…"`（摘要取 CHANGELOG；**纯说明、无构建产物**——本地运行用 `run-release.ps1` 部署版或 `dotnet run`）。
 
+版本号语义见 `README.md`「版本号约定（1.0 起）」：`1.0.x` 修 bug / 性能优化 / 小体验，`1.x.0` 新功能，破坏性变更才升主版本。
+
 ### 许可
 
 应用代码 **MIT**（仓库根 `LICENSE`）；捆绑依赖全部为宽松 / 弱 copyleft 且动态链接（FFmpeg / LibVLC 原生 / LibVLCSharp = LGPL 2.1+，SharpCompress / CommunityToolkit.Mvvm / FFmpeg.AutoGen = MIT），不改变应用许可。增删依赖时核对这一条。
