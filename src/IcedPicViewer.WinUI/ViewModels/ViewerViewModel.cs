@@ -1084,19 +1084,20 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            // MKV attempts direct Media Foundation playback first so a machine
-            // that supports MKV pays zero temp-file writes; if MF rejects it
-            // asynchronously, HandleMediaFailedOnUiThread falls back to remux.
-            // A previously remuxed loose file hits the session cache first.
-            bool directMkv = false;
+            // Non-MP4 containers (MKV / MOV / AVI) attempt direct Media
+            // Foundation playback first so a machine that supports them pays
+            // zero temp-file writes; if MF rejects the file asynchronously,
+            // HandleMediaFailedOnUiThread falls back to remux. A previously
+            // remuxed loose file hits the session cache first.
+            bool directFallback = false;
             var cachedRemux = _videoMetadataService.TryGetCachedRemuxedPath(video.Media);
             if (cachedRemux is not null)
             {
                 playbackPath = cachedRemux;
             }
-            else if (IsDirectMkvPlaybackCandidate(video.Media))
+            else if (IsDirectMfPlaybackCandidate(video.Media))
             {
-                directMkv = true;
+                directFallback = true;
                 playbackPath = await _videoMetadataService
                     .GetPlaybackFilePathAsync(video.Media, remuxIfNeeded: false, ct: ct)
                     .ConfigureAwait(true);
@@ -1114,7 +1115,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            if (await TryStartMediaPlayerAsync(video, playbackPath, generation, directMkv, ct).ConfigureAwait(true))
+            if (await TryStartMediaPlayerAsync(video, playbackPath, generation, directFallback, ct).ConfigureAwait(true))
             {
                 playbackPath = null; // now owned by _currentPlaybackPath
             }
@@ -1191,10 +1192,13 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static bool IsDirectMkvPlaybackCandidate(MediaRef media)
+    private static bool IsDirectMfPlaybackCandidate(MediaRef media)
     {
         var sourceName = media.IsInArchive ? media.ArchiveEntry ?? string.Empty : media.Path;
-        return Path.GetExtension(sourceName).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
+        var ext = Path.GetExtension(sourceName);
+        return ext.Equals(".mkv", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".mov", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".avi", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

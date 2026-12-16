@@ -58,9 +58,10 @@ public interface IVideoMetadataService
     /// Returns a file path that a player can open on disk.
     /// For a loose file, this is just <see cref="MediaRef.Path"/> (optionally
     /// remuxed to MP4 when Media Foundation needs it).
-    /// For an archive entry, the entry is extracted to a fresh temp
-    /// file (in the service's temp dir) that lives until the caller
-    /// invokes <see cref="ReleasePlaybackFilePath"/>.
+    /// For an archive entry, the entry is extracted into the service's
+    /// session temp cache (shared with metadata/thumbnail extraction) and
+    /// leased until the caller invokes <see cref="ReleasePlaybackFilePath"/>;
+    /// the cache keeps the file for reuse until eviction or dispose.
     /// </summary>
     /// <param name="remuxIfNeeded">
     /// When true (default), non-MP4 containers are remuxed for Windows Media

@@ -233,13 +233,32 @@ public sealed class VideoFrameExtractorTests : IDisposable
     }
 
     [Fact]
+    public async Task ExtractFromFileAsync_UsesLocalPathLikeExtractAsync()
+    {
+        var clip = TryMakeClip("from-file.mp4", "320x240", seconds: 1, fps: 10);
+        if (clip is null) return; // FFmpeg natives unavailable.
+
+        var fromFile = await VideoFrameExtractor.ExtractFromFileAsync(clip, 128);
+        var viaMedia = await VideoFrameExtractor.ExtractAsync(
+            MediaRef.FromFile(clip, MediaKind.Video), 128);
+
+        Assert.NotNull(fromFile);
+        Assert.NotNull(viaMedia);
+        Assert.Equal(viaMedia!.Value.FrameWidth, fromFile!.Value.FrameWidth);
+        Assert.Equal(viaMedia.Value.FrameHeight, fromFile.Value.FrameHeight);
+        Assert.Equal(viaMedia.Value.Bgra.Length, fromFile.Value.Bgra.Length);
+    }
+
+    [Fact]
     public async Task ExtractAsync_MissingFile_ReturnsNull()
     {
         // No natives needed: the extractor bails before touching FFmpeg.
         var missing = Path.Combine(_dir, "does-not-exist.mp4");
         var result = await VideoFrameExtractor.ExtractAsync(
             MediaRef.FromFile(missing, MediaKind.Video), 128);
+        var fromFile = await VideoFrameExtractor.ExtractFromFileAsync(missing, 128);
 
         Assert.Null(result);
+        Assert.Null(fromFile);
     }
 }

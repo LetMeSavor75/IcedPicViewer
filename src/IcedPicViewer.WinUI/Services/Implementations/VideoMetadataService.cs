@@ -55,20 +55,14 @@ namespace IcedPicViewer.Services.Implementations;
 /// </para>
 ///
 /// <para>
-/// <b>Archive support:</b> video entries inside archives are handled
-/// by extracting the entry to a fresh temp file in
-/// <c>&lt;exe&gt;\Data\TempVideo\</c> for the duration of
-/// the call (or for the duration of playback, in the playback path).
-/// FFmpeg needs a real file path or a custom AVIO context — there's
-/// no built-in way to feed it a SharpCompress MemoryStream short of
-/// the AVIO read callback, which is significantly more code. Temp
-/// files are tracked in <see cref="_playbackTempFiles"/> and deleted
-/// by <see cref="ReleasePlaybackFilePath"/> or the service's final
-/// cleanup in <see cref="Dispose"/>. Disk cost is the entry's
-/// decompressed size; for typical 1080p H.264 this is 1-3 GB during
-/// playback. The service also cleans up any stray files left in the
-/// temp dir at construction time (handles a previous unclean
-/// shutdown).
+/// <b>Archive support:</b> video entries inside archives are extracted to
+/// a session temp cache in <c>&lt;exe&gt;\Data\TempVideo\</c>. FFmpeg needs
+/// a real file path (or a custom AVIO context), and metadata / thumbnail /
+/// playback reuse the same extracted file instead of re-extracting the
+/// whole entry. The cache is bounded (4 entries / 4 GB), leased while in
+/// use, validated against the archive's (size, mtime), and cleaned up by
+/// eviction, <see cref="ReleasePlaybackFilePath"/> and <see cref="Dispose"/>;
+/// stale files from a previous process are swept at construction.
 /// </para>
 /// </summary>
 public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
@@ -106,11 +100,28 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
     private const int MaxRemuxCacheEntries = 4;
     private const long MaxRemuxCacheBytes = 4L * 1024 * 1024 * 1024;
 
+    // Archive entries are extracted once into a small session cache keyed by
+    // MediaRef.ToString() and validated by the archive's (size, mtime). The
+    // metadata, thumbnail and playback paths then reuse the same temp file
+    // instead of extracting the whole video three times. Leases pin entries
+    // while a thumbnail decode / playback is using the file; eviction and
+    // Dispose delete only unleased paths (the archive token is re-validated
+    // on every acquire, so an edited archive extracts a fresh copy).
+    private readonly Dictionary<string, ExtractedArchiveEntry> _extractedCache =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _extractedCacheOrder = new();
+    private readonly HashSet<string> _extractedCachePaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _extractedLeaseCounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SemaphoreSlim> _extractionLocks = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxExtractedCacheEntries = 4;
+    private const long MaxExtractedCacheBytes = 4L * 1024 * 1024 * 1024;
+
     // <exe>\Data\TempVideo\ — created on first use, cleaned (files deleted)
     // at construction + Dispose. The directory comes from AppDataPaths.
     private readonly string _tempDir;
 
     private readonly record struct RemuxCacheEntry(string TempPath, long SourceSize, long SourceTicks, long TempSize);
+    private readonly record struct ExtractedArchiveEntry(string TempPath, long ArchiveSize, long ArchiveTicks, long FileSize);
 
     public VideoMetadataService(IThumbnailCache thumbnailCache, IThumbnailDiskCache thumbnailDiskCache)
     {
@@ -167,6 +178,20 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
             _remuxCache.Clear();
             _remuxCacheOrder.Clear();
             _remuxCachePaths.Clear();
+
+            var extractedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in _extractedCache.Values) extractedPaths.Add(entry.TempPath);
+            foreach (var path in _extractedLeaseCounts.Keys) extractedPaths.Add(path);
+            foreach (var path in extractedPaths)
+            {
+                try { if (File.Exists(path)) File.Delete(path); }
+                catch (Exception ex) { Trace.TraceWarning($"VideoMetadataService.Dispose: failed to delete {path}: {ex.Message}"); }
+            }
+            _extractedCache.Clear();
+            _extractedCacheOrder.Clear();
+            _extractedCachePaths.Clear();
+            _extractedLeaseCounts.Clear();
+            _extractionLocks.Clear();
         }
     }
 
@@ -219,17 +244,14 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
     {
         if (media.IsInArchive)
         {
-            // Extract to a temp file, then run the metadata read on
-            // that. The temp file is untracked — we delete it ourselves
-            // after the read, regardless of outcome (success or
-            // failure). Playback uses a different, longer-lived path.
-            var tempPath = CreateTempFilePathForSource(media);
+            // Reuse the session extraction cache so metadata, thumbnail and
+            // playback share one extracted temp file.
+            string? tempPath = null;
             try
             {
-                await Task.Run(() => ArchiveHelper.ExtractEntryToFile(media.Path, media.ArchiveEntry!, tempPath), ct);
+                tempPath = await AcquireArchiveExtractAsync(media, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested) return null;
-                if (!File.Exists(tempPath)) return null;
-                return await Task.Run(() => GetMetadataFromFile(tempPath, ct), ct);
+                return await Task.Run(() => GetMetadataFromFile(tempPath, ct), ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -238,7 +260,7 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
             }
             finally
             {
-                TryDeleteTempFileUntracked(tempPath);
+                if (tempPath is not null) ReleaseArchiveExtractLease(tempPath);
             }
         }
         if (!File.Exists(media.Path))
@@ -267,7 +289,25 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
 
         try
         {
-            var frame = await VideoFrameExtractor.ExtractAsync(media, maxSize, ct).ConfigureAwait(false);
+            VideoFrameExtract? frame;
+            if (media.IsInArchive)
+            {
+                var tempPath = await AcquireArchiveExtractAsync(media, ct).ConfigureAwait(false);
+                try
+                {
+                    frame = await VideoFrameExtractor
+                        .ExtractFromFileAsync(tempPath, maxSize, ct)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReleaseArchiveExtractLease(tempPath);
+                }
+            }
+            else
+            {
+                frame = await VideoFrameExtractor.ExtractAsync(media, maxSize, ct).ConfigureAwait(false);
+            }
             if (frame is null) return null;
             var f = frame.Value;
             var sb = MediaLoader.CreateSoftwareBitmap(f.Bgra, f.FrameWidth, f.FrameHeight);
@@ -313,33 +353,24 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
             return await RemuxLooseToMp4Async(media.Path, media.Path, ct);
         }
 
-        // Archive entry: always extract first.
-        var extractPath = CreateTempFilePathForSource(media);
-        ct.ThrowIfCancellationRequested();
-        await Task.Run(() => ArchiveHelper.ExtractEntryToFile(media.Path, media.ArchiveEntry!, extractPath), ct);
-        if (!File.Exists(extractPath))
-        {
-            throw new FileNotFoundException($"Failed to extract archive entry to {extractPath}", extractPath);
-        }
-
+        // Archive entry: extract once into the session cache; thumbnail /
+        // metadata / playback reuse the same temp file.
+        var extractPath = await AcquireArchiveExtractAsync(media, ct).ConfigureAwait(false);
         if (!remuxIfNeeded || !NeedsRemuxToMp4(extractPath))
         {
-            lock (_tempLock)
-            {
-                _playbackTempFiles.Add(extractPath);
-            }
+            // Lease stays held until ReleasePlaybackFilePath(path).
             return extractPath;
         }
 
         try
         {
-            var remuxedArchivePath = await RemuxExtractedToTempAsync(extractPath, ct);
-            TryDeleteTempFileUntracked(extractPath);
+            var remuxedArchivePath = await RemuxExtractedToTempAsync(extractPath, ct).ConfigureAwait(false);
+            ReleaseArchiveExtractLease(extractPath);
             return remuxedArchivePath;
         }
         catch
         {
-            TryDeleteTempFileUntracked(extractPath);
+            ReleaseArchiveExtractLease(extractPath);
             throw;
         }
     }
@@ -473,6 +504,7 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
         // tracked-list membership check is what makes this safe to
         // call on a path the caller obtained from somewhere else.
         bool isTracked;
+        bool isExtractedLease;
         lock (_tempLock)
         {
             if (_remuxCachePaths.Contains(path))
@@ -481,7 +513,15 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
                 // evicts / Dispose deletes it later.
                 return;
             }
-            isTracked = _playbackTempFiles.Remove(path);
+            isExtractedLease = _extractedLeaseCounts.ContainsKey(path);
+            isTracked = !isExtractedLease && _playbackTempFiles.Remove(path);
+        }
+        if (isExtractedLease)
+        {
+            // Cached archive extract: drop this playback/metadata lease; the
+            // cache keeps the file for reuse and eviction/Dispose deletes it.
+            ReleaseArchiveExtractLease(path);
+            return;
         }
         if (!isTracked)
         {
@@ -578,6 +618,204 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
         }
     }
 
+    private static void DeleteTempPaths(List<string>? paths)
+    {
+        if (paths is null) return;
+        foreach (var path in paths) TryDeleteTempFileUntracked(path);
+    }
+
+    private SemaphoreSlim GetExtractionLockLocked(string key)
+    {
+        if (!_extractionLocks.TryGetValue(key, out var semaphore))
+        {
+            semaphore = new SemaphoreSlim(1, 1);
+            _extractionLocks[key] = semaphore;
+        }
+        return semaphore;
+    }
+
+    private void IncrementExtractedLeaseLocked(string path)
+    {
+        _extractedLeaseCounts[path] =
+            (_extractedLeaseCounts.TryGetValue(path, out var count) ? count : 0) + 1;
+    }
+
+    private void RemoveExtractedCacheEntryLocked(
+        string key,
+        ExtractedArchiveEntry entry,
+        ref List<string>? toDelete)
+    {
+        _extractedCache.Remove(key);
+        _extractedCacheOrder.Remove(key);
+        _extractedCachePaths.Remove(entry.TempPath);
+        if (!_extractedLeaseCounts.TryGetValue(entry.TempPath, out var leases) || leases <= 0)
+        {
+            (toDelete ??= new()).Add(entry.TempPath);
+        }
+    }
+
+    private void EvictExtractedCacheLocked(ref List<string>? toDelete)
+    {
+        while (_extractedCacheOrder.Count > 1)
+        {
+            long total = 0;
+            foreach (var entry in _extractedCache.Values) total += entry.FileSize;
+            if (_extractedCacheOrder.Count <= MaxExtractedCacheEntries &&
+                total <= MaxExtractedCacheBytes)
+            {
+                break;
+            }
+
+            var evicted = false;
+            for (var i = 0; i < _extractedCacheOrder.Count; i++)
+            {
+                var key = _extractedCacheOrder[i];
+                if (!_extractedCache.TryGetValue(key, out var entry))
+                {
+                    _extractedCacheOrder.RemoveAt(i);
+                    evicted = true;
+                    break;
+                }
+                if (_extractedLeaseCounts.TryGetValue(entry.TempPath, out var leases) && leases > 0)
+                {
+                    continue;
+                }
+                RemoveExtractedCacheEntryLocked(key, entry, ref toDelete);
+                evicted = true;
+                break;
+            }
+            if (!evicted) break; // every other entry is leased; allow a temporary overshoot
+        }
+    }
+
+    private void ReleaseArchiveExtractLease(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        List<string>? toDelete = null;
+        lock (_tempLock)
+        {
+            if (!_extractedLeaseCounts.TryGetValue(path, out var count)) return;
+            if (count > 1)
+            {
+                _extractedLeaseCounts[path] = count - 1;
+                return;
+            }
+            _extractedLeaseCounts.Remove(path);
+            if (!_extractedCachePaths.Contains(path))
+            {
+                (toDelete ??= new()).Add(path);
+            }
+            else
+            {
+                EvictExtractedCacheLocked(ref toDelete);
+            }
+        }
+        DeleteTempPaths(toDelete);
+    }
+
+    private async Task<string> AcquireArchiveExtractAsync(MediaRef media, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var archivePath = media.Path;
+        var archiveInfo = new FileInfo(archivePath);
+        if (!archiveInfo.Exists)
+        {
+            throw new FileNotFoundException($"Archive not found: {archivePath}", archivePath);
+        }
+        var archiveSize = archiveInfo.Length;
+        var archiveTicks = archiveInfo.LastWriteTimeUtc.Ticks;
+        var key = media.ToString();
+
+        List<string>? toDelete = null;
+        SemaphoreSlim semaphore;
+        lock (_tempLock)
+        {
+            if (TryTakeCachedExtractionLocked(key, archiveSize, archiveTicks, ref toDelete, out var hitPath))
+            {
+                return hitPath;
+            }
+            semaphore = GetExtractionLockLocked(key);
+        }
+        DeleteTempPaths(toDelete);
+
+        await semaphore.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_tempLock)
+            {
+                if (TryTakeCachedExtractionLocked(key, archiveSize, archiveTicks, ref toDelete, out var hitPath))
+                {
+                    return hitPath;
+                }
+            }
+            DeleteTempPaths(toDelete);
+            toDelete = null;
+
+            var tempPath = CreateTempFilePathForSource(media);
+            try
+            {
+                await Task.Run(
+                    () => ArchiveHelper.ExtractEntryToFile(archivePath, media.ArchiveEntry!, tempPath),
+                    ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (!File.Exists(tempPath))
+                {
+                    throw new FileNotFoundException(
+                        $"Failed to extract archive entry to {tempPath}", tempPath);
+                }
+            }
+            catch
+            {
+                TryDeleteTempFileUntracked(tempPath);
+                throw;
+            }
+
+            var fileSize = new FileInfo(tempPath).Length;
+            lock (_tempLock)
+            {
+                if (_extractedCache.TryGetValue(key, out var existing))
+                {
+                    RemoveExtractedCacheEntryLocked(key, existing, ref toDelete);
+                }
+                var entry = new ExtractedArchiveEntry(tempPath, archiveSize, archiveTicks, fileSize);
+                _extractedCache[key] = entry;
+                _extractedCacheOrder.Add(key);
+                _extractedCachePaths.Add(tempPath);
+                IncrementExtractedLeaseLocked(tempPath);
+                EvictExtractedCacheLocked(ref toDelete);
+            }
+            DeleteTempPaths(toDelete);
+            return tempPath;
+        }
+        finally
+        {
+            semaphore.Release();
+        }
+    }
+
+    private bool TryTakeCachedExtractionLocked(
+        string key,
+        long archiveSize,
+        long archiveTicks,
+        ref List<string>? toDelete,
+        out string path)
+    {
+        path = string.Empty;
+        if (!_extractedCache.TryGetValue(key, out var cached)) return false;
+        if (cached.ArchiveSize == archiveSize &&
+            cached.ArchiveTicks == archiveTicks &&
+            File.Exists(cached.TempPath))
+        {
+            _extractedCacheOrder.Remove(key);
+            _extractedCacheOrder.Add(key);
+            IncrementExtractedLeaseLocked(cached.TempPath);
+            path = cached.TempPath;
+            return true;
+        }
+        RemoveExtractedCacheEntryLocked(key, cached, ref toDelete);
+        return false;
+    }
+
     // -----------------------------------------------------------------
     /// <summary>
     /// Build a unique temp file path for an archive media. The
@@ -610,10 +848,11 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
     /// removed the .mov container demuxer from Media Foundation; .mkv
     /// and .avi are also not universally available in the stock MF
     /// media-resolver list across Windows versions. The check is
-    /// intentionally coarse (extension-only); for .mkv the viewer first
-    /// attempts direct MF playback (Windows 11 can open H.264 MKV without
-    /// remux) and calls this service's remux fallback only if that fails.
-    /// Other non-MP4 containers still go straight through remux.
+    /// intentionally coarse (extension-only); for .mkv / .mov / .avi the
+    /// viewer first attempts direct MF playback (Windows 11 can open these
+    /// containers without remux) and calls this service's remux fallback
+    /// only if that fails. Other non-MP4 containers still go straight
+    /// through remux.
     /// </para>
     /// </summary>
     private static bool NeedsRemuxToMp4(string filePath)

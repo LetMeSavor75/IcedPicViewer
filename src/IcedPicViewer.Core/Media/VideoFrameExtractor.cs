@@ -81,6 +81,26 @@ public static class VideoFrameExtractor
         }, ct);
     }
 
+    /// <summary>
+    /// Extracts one scaled first frame from an already-extracted local media
+    /// file. Used by shells that extract archive entries into their own temp
+    /// cache so the thumbnail and later playback reuse the same file.
+    /// </summary>
+    public static Task<VideoFrameExtract?> ExtractFromFileAsync(
+        string path, int maxEdge, CancellationToken ct = default)
+    {
+        FFmpegBootstrap.EnsureInitialized();
+        if (!FFmpegBootstrap.IsReady || maxEdge < 1 || string.IsNullOrEmpty(path))
+            return Task.FromResult<VideoFrameExtract?>(null);
+
+        return Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!File.Exists(path)) return null;
+            return ExtractAndScaleFrame(path, maxEdge, ct);
+        }, ct);
+    }
+
     private static unsafe VideoFrameExtract? ExtractAndScaleFrame(
         string path, int maxSize, CancellationToken ct)
     {
