@@ -310,47 +310,7 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
             // Slow path: container is one MF can't play (.mov, .mkv,
             // .avi, .webm...). Remux into MP4 via FFmpeg (stream copy —
             // fails when the codec cannot live in MP4, e.g. VP8/VP9/ProRes).
-            var sourceInfo = new FileInfo(media.Path);
-            if (!sourceInfo.Exists)
-            {
-                return media.Path;
-            }
-            var sourceSize = sourceInfo.Length;
-            var sourceTicks = sourceInfo.LastWriteTimeUtc.Ticks;
-
-            lock (_tempLock)
-            {
-                if (_remuxCache.TryGetValue(media.Path, out var cached) &&
-                    cached.SourceSize == sourceSize &&
-                    cached.SourceTicks == sourceTicks &&
-                    File.Exists(cached.TempPath))
-                {
-                    // Refresh LRU order.
-                    _remuxCacheOrder.Remove(media.Path);
-                    _remuxCacheOrder.Add(media.Path);
-                    return cached.TempPath;
-                }
-            }
-
-            var remuxedPath = Path.Combine(_tempDir, $"ipv-video-{Guid.NewGuid():N}.mp4");
-            try
-            {
-                await Task.Run(() => RemuxToMp4(media.Path, remuxedPath, ct), ct);
-            }
-            catch
-            {
-                TryDeleteTempFileUntracked(remuxedPath);
-                throw;
-            }
-            if (!File.Exists(remuxedPath))
-            {
-                TryDeleteTempFileUntracked(remuxedPath);
-                throw new FileNotFoundException(
-                    $"RemuxToMp4 produced no output for {media.Path}", remuxedPath);
-            }
-            var tempSize = new FileInfo(remuxedPath).Length;
-            RegisterRemuxCacheEntry(media.Path, sourceSize, sourceTicks, remuxedPath, tempSize);
-            return remuxedPath;
+            return await RemuxLooseToMp4Async(media.Path, media.Path, ct);
         }
 
         // Archive entry: always extract first.
@@ -371,30 +331,136 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
             return extractPath;
         }
 
-        var remuxedArchivePath = Path.Combine(_tempDir, $"ipv-video-{Guid.NewGuid():N}.mp4");
         try
         {
-            await Task.Run(() => RemuxToMp4(extractPath, remuxedArchivePath, ct), ct);
+            var remuxedArchivePath = await RemuxExtractedToTempAsync(extractPath, ct);
+            TryDeleteTempFileUntracked(extractPath);
+            return remuxedArchivePath;
         }
         catch
         {
-            TryDeleteTempFileUntracked(remuxedArchivePath);
             TryDeleteTempFileUntracked(extractPath);
             throw;
         }
-        if (!File.Exists(remuxedArchivePath))
+    }
+
+    public string? TryGetCachedRemuxedPath(MediaRef media)
+    {
+        if (media.IsInArchive) return null;
+
+        long sourceSize;
+        long sourceTicks;
+        try
         {
-            TryDeleteTempFileUntracked(remuxedArchivePath);
-            TryDeleteTempFileUntracked(extractPath);
-            throw new FileNotFoundException(
-                $"RemuxToMp4 produced no output for archive entry {media.ArchiveEntry}", remuxedArchivePath);
+            var info = new FileInfo(media.Path);
+            if (!info.Exists) return null;
+            sourceSize = info.Length;
+            sourceTicks = info.LastWriteTimeUtc.Ticks;
         }
-        TryDeleteTempFileUntracked(extractPath);
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.TraceWarning($"VideoMetadataService.TryGetCachedRemuxedPath stat failed for {media.Path}: {ex.Message}");
+            return null;
+        }
+
         lock (_tempLock)
         {
-            _playbackTempFiles.Add(remuxedArchivePath);
+            if (_remuxCache.TryGetValue(media.Path, out var cached) &&
+                cached.SourceSize == sourceSize &&
+                cached.SourceTicks == sourceTicks &&
+                File.Exists(cached.TempPath))
+            {
+                _remuxCacheOrder.Remove(media.Path);
+                _remuxCacheOrder.Add(media.Path);
+                return cached.TempPath;
+            }
         }
-        return remuxedArchivePath;
+        return null;
+    }
+
+    public async Task<string> RemuxPlaybackFileAsync(MediaRef media, string sourcePath, CancellationToken ct = default)
+    {
+        if (!media.IsInArchive)
+        {
+            return await RemuxLooseToMp4Async(sourcePath, media.Path, ct);
+        }
+
+        if (string.IsNullOrEmpty(sourcePath))
+        {
+            throw new InvalidOperationException("RemuxPlaybackFileAsync requires a prepared source file.");
+        }
+        return await RemuxExtractedToTempAsync(sourcePath, ct);
+    }
+
+    private async Task<string> RemuxLooseToMp4Async(string sourcePath, string cacheKey, CancellationToken ct)
+    {
+        var sourceInfo = new FileInfo(sourcePath);
+        if (!sourceInfo.Exists)
+        {
+            return sourcePath;
+        }
+        var sourceSize = sourceInfo.Length;
+        var sourceTicks = sourceInfo.LastWriteTimeUtc.Ticks;
+
+        lock (_tempLock)
+        {
+            if (_remuxCache.TryGetValue(cacheKey, out var cached) &&
+                cached.SourceSize == sourceSize &&
+                cached.SourceTicks == sourceTicks &&
+                File.Exists(cached.TempPath))
+            {
+                // Refresh LRU order.
+                _remuxCacheOrder.Remove(cacheKey);
+                _remuxCacheOrder.Add(cacheKey);
+                return cached.TempPath;
+            }
+        }
+
+        var remuxedPath = Path.Combine(_tempDir, $"ipv-video-{Guid.NewGuid():N}.mp4");
+        try
+        {
+            await Task.Run(() => RemuxToMp4(sourcePath, remuxedPath, ct), ct);
+        }
+        catch
+        {
+            TryDeleteTempFileUntracked(remuxedPath);
+            throw;
+        }
+        if (!File.Exists(remuxedPath))
+        {
+            TryDeleteTempFileUntracked(remuxedPath);
+            throw new FileNotFoundException(
+                $"RemuxToMp4 produced no output for {sourcePath}", remuxedPath);
+        }
+        var tempSize = new FileInfo(remuxedPath).Length;
+        RegisterRemuxCacheEntry(cacheKey, sourceSize, sourceTicks, remuxedPath, tempSize);
+        return remuxedPath;
+    }
+
+    private async Task<string> RemuxExtractedToTempAsync(string sourcePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var remuxedPath = Path.Combine(_tempDir, $"ipv-video-{Guid.NewGuid():N}.mp4");
+        try
+        {
+            await Task.Run(() => RemuxToMp4(sourcePath, remuxedPath, ct), ct);
+        }
+        catch
+        {
+            TryDeleteTempFileUntracked(remuxedPath);
+            throw;
+        }
+        if (!File.Exists(remuxedPath))
+        {
+            TryDeleteTempFileUntracked(remuxedPath);
+            throw new FileNotFoundException(
+                $"RemuxToMp4 produced no output for {sourcePath}", remuxedPath);
+        }
+        lock (_tempLock)
+        {
+            _playbackTempFiles.Add(remuxedPath);
+        }
+        return remuxedPath;
     }
 
     public void ReleasePlaybackFilePath(string path)
@@ -542,11 +608,12 @@ public sealed class VideoMetadataService : IVideoMetadataService, IDisposable
     /// <para>
     /// Background: since the 2018 QuickTime CVE cleanup Microsoft
     /// removed the .mov container demuxer from Media Foundation; .mkv
-    /// and .avi are also not in the stock MF media-resolver list.
-    /// The check is intentionally coarse (extension-only) — a finer
-    /// "can MF decode this exact file" check would require sniffing
-    /// the codec set, which FFmpeg already does at remux time, so
-    /// we'd just be duplicating work.
+    /// and .avi are also not universally available in the stock MF
+    /// media-resolver list across Windows versions. The check is
+    /// intentionally coarse (extension-only); for .mkv the viewer first
+    /// attempts direct MF playback (Windows 11 can open H.264 MKV without
+    /// remux) and calls this service's remux fallback only if that fails.
+    /// Other non-MP4 containers still go straight through remux.
     /// </para>
     /// </summary>
     private static bool NeedsRemuxToMp4(string filePath)

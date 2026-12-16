@@ -216,6 +216,7 @@ RunScanAndBatchAsync ── ScanBatchSize/ScanBatchMs ── FlushScanBatch
 - **Watcher**：`GalleryViewModel` 批处理事件；目录 Created 递归扫描子树、Deleted 按路径前缀删子树、Renamed 区分媒体文件与目录（目录重命名/移出走重扫）；`FileSystemWatcher.Error` 发 `WatchChangeType.Overflow` 触发全量重扫；忽略无关文件的 `Modified`。
 - **动图 WebP**：`AnimatedWebpDecoder` 保持 FFmpeg 上下文逐帧解码；`AnimatedWebpPlayer` 在 worker 解码并创建 `SoftwareBitmap`（UI 线程只 `SetBitmapAsync`），有界预取 4 帧并在预取到 EOF 时提前重开循环。禁止退回一次性解码全帧列表。
 - **归档读取**：`.zip` 走 `ZipFile`；`.tar` / `.rar` / `.7z` 优先 `ArchiveFactory.OpenArchive` 随机访问，失败（如 solid RAR）自动回退 `ReaderFactory` 流式；`.tar.gz` 等压缩 tar 保持流式。支持格式变化同步 `README.md` 与 `ArchiveHelperTests`。
+- **MKV 播放**：`.mkv` 先尝试 Media Foundation 直读（不写临时文件；Win11 实测 H.264 MKV 可播放/Seek）；`MediaFailed` 时由 `ViewerViewModel` 异步回退 `RemuxPlaybackFileAsync`，完成后 `MediaOpened` 清除回退标记（之后失败按普通播放错误处理）。松散文件 remux 结果进会话缓存，重播优先复用；归档条目的直接播放路径为一次性解压临时文件，不回写 MP4。
 - **LibVLC**：`MediaPlayer.Stop()` 会同步 join，必须留在后台线程（`VlcPlaybackService.StopAsync` → `StopCore`），不要直接调到 UI 线程。
 
 ## 定稿架构

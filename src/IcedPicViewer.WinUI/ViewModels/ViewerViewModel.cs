@@ -45,6 +45,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     private int _playGeneration;
     private MediaPlayer? _mediaPlayer;
     private string? _currentPlaybackPath;
+    private VideoItem? _currentPlaybackVideo;
+    private bool _currentPlaybackNeedsRemuxFallback;
     private readonly VlcPlaybackService _vlc = new();
 
     // Items currently holding a viewer-decoded FullImage (Fit/1:1/preload).
@@ -1082,36 +1084,44 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            // Get a file path Media Foundation can read (may remux to MP4).
-            playbackPath = await _videoMetadataService.GetPlaybackFilePathAsync(video.Media, ct: ct);
+            // MKV attempts direct Media Foundation playback first so a machine
+            // that supports MKV pays zero temp-file writes; if MF rejects it
+            // asynchronously, HandleMediaFailedOnUiThread falls back to remux.
+            // A previously remuxed loose file hits the session cache first.
+            bool directMkv = false;
+            var cachedRemux = _videoMetadataService.TryGetCachedRemuxedPath(video.Media);
+            if (cachedRemux is not null)
+            {
+                playbackPath = cachedRemux;
+            }
+            else if (IsDirectMkvPlaybackCandidate(video.Media))
+            {
+                directMkv = true;
+                playbackPath = await _videoMetadataService
+                    .GetPlaybackFilePathAsync(video.Media, remuxIfNeeded: false, ct: ct)
+                    .ConfigureAwait(true);
+            }
+            else
+            {
+                // Get a file path Media Foundation can read (may remux to MP4).
+                playbackPath = await _videoMetadataService
+                    .GetPlaybackFilePathAsync(video.Media, ct: ct)
+                    .ConfigureAwait(true);
+            }
             if (isStale())
             {
                 ReleasePlaybackPath(ref playbackPath);
                 return;
             }
 
-            var file = await StorageFile.GetFileFromPathAsync(playbackPath);
-            if (isStale())
+            if (await TryStartMediaPlayerAsync(video, playbackPath, generation, directMkv, ct).ConfigureAwait(true))
+            {
+                playbackPath = null; // now owned by _currentPlaybackPath
+            }
+            else
             {
                 ReleasePlaybackPath(ref playbackPath);
-                return;
             }
-            var source = MediaSource.CreateFromStorageFile(file);
-
-            var player = new MediaPlayer();
-            player.Volume = EffectiveVolume;
-            player.IsMuted = IsMuted;
-            player.VolumeChanged += OnMediaPlayerVolumeChanged;
-            player.IsMutedChanged += OnMediaPlayerIsMutedChanged;
-            player.Source = source;
-            player.MediaOpened += OnMediaPlayerOpened;
-            player.MediaFailed += OnMediaPlayerFailed;
-            MediaPlayer = player;
-            _currentPlaybackPath = playbackPath;
-            IsUsingVlc = false;
-            IsVideoPlaying = true;
-            player.Play();
-            playbackPath = null; // now owned by _currentPlaybackPath
         }
         catch (Exception ex) when (isStale())
         {
@@ -1139,6 +1149,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                         playbackPath = null;
                         _currentPlaybackPath = null;
                     }
+                    _currentPlaybackVideo = null;
+                    _currentPlaybackNeedsRemuxFallback = false;
                     MediaPlayer = null;
                     await PlayWithVlcAsync(vRetry, generation, ct).ConfigureAwait(true);
                     return;
@@ -1155,6 +1167,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             IsUsingVlc = false;
             VlcPlayer = null;
             IsVideoPlaying = false;
+            _currentPlaybackVideo = null;
+            _currentPlaybackNeedsRemuxFallback = false;
             if (playbackPath != null)
             {
                 _videoMetadataService.ReleasePlaybackFilePath(playbackPath);
@@ -1170,6 +1184,219 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            if (generation == _playGeneration)
+            {
+                IsVideoPreparing = false;
+            }
+        }
+    }
+
+    private static bool IsDirectMkvPlaybackCandidate(MediaRef media)
+    {
+        var sourceName = media.IsInArchive ? media.ArchiveEntry ?? string.Empty : media.Path;
+        return Path.GetExtension(sourceName).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Opens and starts a Media Player for <paramref name="playbackPath"/>.
+    /// Returns false when the attempt became stale before the player started
+    /// (caller still owns <paramref name="playbackPath"/>); on success the
+    /// path ownership moves to <see cref="_currentPlaybackPath"/>.
+    /// </summary>
+    private async Task<bool> TryStartMediaPlayerAsync(
+        VideoItem video,
+        string playbackPath,
+        int generation,
+        bool directRemuxFallback,
+        CancellationToken ct)
+    {
+        var file = await StorageFile.GetFileFromPathAsync(playbackPath);
+        if (generation != _playGeneration || ct.IsCancellationRequested ||
+            !ReferenceEquals(SelectedItem, video))
+        {
+            return false;
+        }
+
+        var source = MediaSource.CreateFromStorageFile(file);
+        var player = new MediaPlayer
+        {
+            Volume = EffectiveVolume,
+            IsMuted = IsMuted,
+        };
+        player.VolumeChanged += OnMediaPlayerVolumeChanged;
+        player.IsMutedChanged += OnMediaPlayerIsMutedChanged;
+        player.MediaOpened += OnMediaPlayerOpened;
+        player.MediaFailed += OnMediaPlayerFailed;
+
+        _currentPlaybackPath = playbackPath;
+        _currentPlaybackVideo = video;
+        _currentPlaybackNeedsRemuxFallback = directRemuxFallback;
+        MediaPlayer = player;
+        IsUsingVlc = false;
+        IsVideoPlaying = true;
+        try
+        {
+            player.Source = source;
+            player.Play();
+            return true;
+        }
+        catch
+        {
+            MediaPlayer = null;
+            _currentPlaybackPath = null;
+            _currentPlaybackVideo = null;
+            _currentPlaybackNeedsRemuxFallback = false;
+            IsVideoPlaying = false;
+            _ = DisposeMediaPlayerOffThreadAsync(player);
+            try { source.Dispose(); }
+            catch (Exception ex) { Trace.TraceWarning($"ViewerViewModel: source dispose threw: {ex.GetType().Name}: {ex.Message}"); }
+            throw;
+        }
+    }
+
+    private Task DisposeMediaPlayerOffThreadAsync(MediaPlayer player, string? releasePath = null)
+    {
+        return Task.Run(() =>
+        {
+            try
+            {
+                player.MediaOpened -= OnMediaPlayerOpened;
+                player.MediaFailed -= OnMediaPlayerFailed;
+                player.VolumeChanged -= OnMediaPlayerVolumeChanged;
+                player.IsMutedChanged -= OnMediaPlayerIsMutedChanged;
+                player.Pause();
+                player.Source = null;
+                player.Dispose();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.TraceWarning($"ViewerViewModel: failed player dispose threw: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                if (releasePath is not null)
+                {
+                    try { _videoMetadataService.ReleasePlaybackFilePath(releasePath); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        Trace.TraceWarning($"ViewerViewModel: failed release threw: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// <summary>
+    /// Runs after a direct MKV MediaPlayer attempt fails asynchronously:
+    /// disposes the failed player, remuxes the already-prepared source to MP4
+    /// and starts a fresh player. If remux fails, tries LibVLC on the
+    /// original container before surfacing the preparation error.
+    /// </summary>
+    private async Task FallbackDirectPlaybackToRemuxAsync(
+        VideoItem video,
+        string? directPath,
+        Task disposeTask)
+    {
+        var generation = ++_playGeneration;
+        var oldPlayCts = _playCts;
+        _playCts = null;
+        oldPlayCts?.Cancel();
+        oldPlayCts?.Dispose();
+        var playCts = new CancellationTokenSource();
+        _playCts = playCts;
+        var ct = playCts.Token;
+        var isStale = () => generation != _playGeneration
+                            || ct.IsCancellationRequested
+                            || !ReferenceEquals(SelectedItem, video);
+
+        IsVideoPreparing = true;
+        ErrorMessage = null;
+        string? sourcePath = directPath;
+        string? remuxedPath = null;
+        try
+        {
+            await disposeTask.ConfigureAwait(true);
+            if (string.IsNullOrEmpty(sourcePath))
+                throw new InvalidOperationException("Direct playback failed without a playback path.");
+            if (isStale()) return;
+
+            remuxedPath = await _videoMetadataService
+                .RemuxPlaybackFileAsync(video.Media, sourcePath, ct)
+                .ConfigureAwait(true);
+            // The direct source (archive extract temp) is no longer needed.
+            _videoMetadataService.ReleasePlaybackFilePath(sourcePath);
+            sourcePath = null;
+
+            if (isStale())
+            {
+                ReleasePlaybackPath(ref remuxedPath);
+                return;
+            }
+            if (await TryStartMediaPlayerAsync(video, remuxedPath, generation, directRemuxFallback: false, ct).ConfigureAwait(true))
+            {
+                remuxedPath = null; // now owned by _currentPlaybackPath
+            }
+            else
+            {
+                ReleasePlaybackPath(ref remuxedPath);
+            }
+        }
+        catch (Exception ex) when (isStale())
+        {
+            if (ex is not OperationCanceledException)
+            {
+                Trace.TraceWarning($"ViewerViewModel direct-fallback aborted for stale {video.Id}: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"ViewerViewModel direct-fallback remux failed for {video.Id}: {ex.GetType().Name}: {ex.Message}");
+            if (sourcePath is not null)
+            {
+                var path = sourcePath;
+                ReleasePlaybackPath(ref path);
+                sourcePath = null;
+            }
+            ReleasePlaybackPath(ref remuxedPath);
+
+            // Remux failed — try LibVLC on the original container before giving up.
+            if (ex is not OperationCanceledException && ReferenceEquals(SelectedItem, video))
+            {
+                try
+                {
+                    _currentPlaybackVideo = null;
+                    _currentPlaybackNeedsRemuxFallback = false;
+                    MediaPlayer = null;
+                    await PlayWithVlcAsync(video, generation, ct).ConfigureAwait(true);
+                    return;
+                }
+                catch (Exception vlcEx)
+                {
+                    Trace.TraceError($"ViewerViewModel direct-fallback VLC: {vlcEx.Message}");
+                }
+            }
+            if (isStale()) return;
+
+            MediaPlayer = null;
+            IsUsingVlc = false;
+            VlcPlayer = null;
+            IsVideoPlaying = false;
+            _currentPlaybackVideo = null;
+            _currentPlaybackNeedsRemuxFallback = false;
+            ErrorMessage = BuildPrePlayErrorMessage(ex, video.Codec);
+        }
+        finally
+        {
+            if (sourcePath is not null)
+            {
+                var path = sourcePath;
+                ReleasePlaybackPath(ref path);
+            }
+            if (remuxedPath is not null)
+            {
+                var path = remuxedPath;
+                ReleasePlaybackPath(ref path);
+            }
             if (generation == _playGeneration)
             {
                 IsVideoPreparing = false;
@@ -1274,6 +1501,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         _vlc.Volume = EffectiveVolume;
         VlcPlayer = _vlc.Player;
         _currentPlaybackPath = path;
+        _currentPlaybackVideo = video;
+        _currentPlaybackNeedsRemuxFallback = false;
         IsUsingVlc = true;
         IsVideoPlaying = true;
         _vlc.Play();
@@ -1326,6 +1555,18 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     private void OnMediaPlayerOpened(MediaPlayer sender, object args)
     {
         Trace.TraceInformation($"ViewerViewModel: MediaPlayer opened for {SelectedItem?.Id}");
+
+        // Once the direct attempt has actually opened, a later failure is a
+        // playback/decode error, not a container rejection — do not treat it
+        // as a reason to remux the whole file.
+        var openedPlayer = sender;
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(openedPlayer, _mediaPlayer))
+            {
+                _currentPlaybackNeedsRemuxFallback = false;
+            }
+        });
     }
 
     private void OnMediaPlayerFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
@@ -1346,50 +1587,47 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     {
         // Only reset VM state if this failed player is still the active
         // one. If the user already navigated away, StopAndDisposePlayer
-        // already cleaned up the old player and its temp file — we must
+        // already cleaned up the old player and its temp file - we must
         // NOT kill the new player that replaced it.
         bool isCurrent = ReferenceEquals(failedPlayer, _mediaPlayer);
         if (isCurrent)
         {
-            // Detach + release only for the still-current player.
-            // Order: null MediaPlayer first so the XAML code-behind
-            // detaches the MediaPlayerElement before IsVideoPlaying
-            // flips and changes surface visibility.
+            // Detach only for the still-current player. Order: null
+            // MediaPlayer first so the XAML code-behind detaches the
+            // MediaPlayerElement before IsVideoPlaying flips and changes
+            // surface visibility.
+            var pathToRelease = _currentPlaybackPath ?? failedPath;
+            var video = _currentPlaybackVideo;
+            bool canTryRemuxFallback = _currentPlaybackNeedsRemuxFallback &&
+                video is not null && ReferenceEquals(SelectedItem, video);
+
             MediaPlayer = null;
             _currentPlaybackPath = null;
+            _currentPlaybackVideo = null;
+            _currentPlaybackNeedsRemuxFallback = false;
             IsVideoPlaying = false;
 
-            if (failedPlayer is not null)
+            if (canTryRemuxFallback)
             {
-                try
-                {
-                    failedPlayer.VolumeChanged -= OnMediaPlayerVolumeChanged;
-                    failedPlayer.IsMutedChanged -= OnMediaPlayerIsMutedChanged;
-                    failedPlayer.Source = null;
-                    failedPlayer.Dispose();
-                }
-                catch (Exception ex) { Trace.TraceWarning($"ViewerViewModel: failed player dispose threw: {ex.GetType().Name}: {ex.Message}"); }
-            }
-            if (failedPath is not null)
-            {
-                try { _videoMetadataService.ReleasePlaybackFilePath(failedPath); }
-                catch (Exception ex) { Trace.TraceWarning($"ViewerViewModel: failed release threw: {ex.GetType().Name}: {ex.Message}"); }
+                Trace.TraceWarning(
+                    $"ViewerViewModel: direct MF playback failed for {video!.Id} " +
+                    $"({args.Error}, hr=0x{args.ExtendedErrorCode:X8}); falling back to remux");
+                var disposeTask = DisposeMediaPlayerOffThreadAsync(failedPlayer);
+                _ = FallbackDirectPlaybackToRemuxAsync(video, pathToRelease, disposeTask);
+                return;
             }
 
-            // Log + hint only when still on the failed video — if the
-            // user navigated away, OnSelectedItemChanged already cleared
-            // ErrorMessage and logging a stale player is noise.
+            // MediaPlayer.Dispose can join native threads; keep it (and the
+            // temp-file release) off the UI thread. Pinned hint: no
+            // auto-dismiss timer, no close button; cleared on navigation.
+            _ = DisposeMediaPlayerOffThreadAsync(failedPlayer, pathToRelease);
             Trace.TraceError($"ViewerViewModel.MediaFailed for {SelectedItem?.Id}: error={args.Error}, hr=0x{args.ExtendedErrorCode:X8}, msg={args.ErrorMessage}");
-
-            // Pinned hint: no auto-dismiss timer, no close button.
-            // Cleared by OnSelectedItemChanged when the user navigates to
-            // another item (Next / Prev / Close / Delete).
             var codec = SelectedItem is VideoItem v ? v.Codec : string.Empty;
             ErrorMessage = BuildPlaybackErrorMessage(args, codec);
         }
         else
         {
-            // Not the active player — StopAndDisposePlayer already
+            // Not the active player - StopAndDisposePlayer already
             // disposed it and released its temp file. Skip cleanup
             // (avoid double-release) and skip error hint (the hint
             // belongs to the old video, not the current one).
@@ -1468,6 +1706,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         VlcPlayer = null;
         IsUsingVlc = false;
         _currentPlaybackPath = null;
+        _currentPlaybackVideo = null;
+        _currentPlaybackNeedsRemuxFallback = false;
         IsVideoPlaying = false;
         IsVideoPreparing = false;
 

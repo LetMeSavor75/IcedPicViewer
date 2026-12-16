@@ -30,7 +30,7 @@
 |------|------|
 | 平台 | Windows x64（unpackaged） |
 | 图片解码 | WIC |
-| 视频播放 | `MediaPlayerElement`（系统编解码；部分容器 FFmpeg remux）；LibVLC 软渲染回退（`VlcImageSurface`） |
+| 视频播放 | `MediaPlayerElement`（系统编解码；MKV 先尝试直读，失败再 FFmpeg remux；其他非 MP4 容器 remux）；LibVLC 软渲染回退（`VlcImageSurface`） |
 | 键盘全局路径 | `WH_KEYBOARD` hook（见 `AGENTS.md`） |
 | 动图 GIF / WebP | GIF：平台原生动画器；WebP：平台栈只出静帧（实测）→ 查看器自绘帧时钟（FFmpeg 逐帧流式解码，有界预取 4 帧） |
 

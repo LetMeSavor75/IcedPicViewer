@@ -70,6 +70,23 @@ public interface IVideoMetadataService
     Task<string> GetPlaybackFilePathAsync(MediaRef media, bool remuxIfNeeded = true, CancellationToken ct = default);
 
     /// <summary>
+    /// Returns an already-remuxed MP4 path from the session cache when it is
+    /// still valid for <paramref name="media"/> (loose files only), or null.
+    /// The returned path stays owned by the cache; releasing it is a no-op.
+    /// </summary>
+    string? TryGetCachedRemuxedPath(MediaRef media);
+
+    /// <summary>
+    /// Remuxes an already-prepared playback source into a temporary MP4.
+    /// Used when a direct Media Foundation attempt on a loose file or an
+    /// extracted archive entry fails and playback falls back to MP4.
+    /// For archive sources <paramref name="sourcePath"/> remains owned by
+    /// the caller and must still be released via
+    /// <see cref="ReleasePlaybackFilePath"/>.
+    /// </summary>
+    Task<string> RemuxPlaybackFileAsync(MediaRef media, string sourcePath, CancellationToken ct = default);
+
+    /// <summary>
     /// Releases a previously-returned playback file path. For loose
     /// files this is a no-op (the path points at the user's real
     /// file). For archive extracts it deletes the temp file the
