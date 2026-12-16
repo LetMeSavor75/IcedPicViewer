@@ -2352,6 +2352,78 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         return separator == Path.DirectorySeparatorChar || separator == Path.AltDirectorySeparatorChar;
     }
 
+    private static MediaRef RewriteDirectoryMedia(MediaRef media, string oldDir, string newDir)
+    {
+        if (!IsUnderDirectory(media.Path, oldDir)) return media;
+        var suffix = media.Path.Substring(oldDir.Length);
+        return media with { Path = string.Concat(newDir, suffix) };
+    }
+
+    /// <summary>
+    /// Rewrites every known source under <paramref name="oldDir"/> to the
+    /// matching path under <paramref name="newDir"/> in the master list,
+    /// pending queue, metadata cache and already-loaded Items. Keeps the
+    /// MediaItem instances (and their thumbnails/FullImage/scroll position)
+    /// instead of clearing the collection; returns false if nothing matched.
+    /// </summary>
+    private bool RewriteDirectorySources(string oldDir, string newDir)
+    {
+        var keyMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        lock (_remainingLock)
+        {
+            for (var i = 0; i < _allSources.Count; i++)
+            {
+                var oldMedia = _allSources[i];
+                var rewritten = RewriteDirectoryMedia(oldMedia, oldDir, newDir);
+                if (rewritten.Path == oldMedia.Path) continue;
+                var oldId = oldMedia.ToString();
+                var newId = rewritten.ToString();
+                if (oldId == newId) continue;
+                keyMap[oldId] = newId;
+                _allSourceIds.Remove(oldId);
+                _allSourceIds.Add(newId);
+                _allSources[i] = rewritten;
+            }
+            for (var i = 0; i < _remainingSources.Count; i++)
+            {
+                _remainingSources[i] = RewriteDirectoryMedia(_remainingSources[i], oldDir, newDir);
+            }
+            DiscoveredCount = _allSources.Count;
+            CanLoadMore = _remainingSources.Count > 0;
+        }
+        if (keyMap.Count == 0) return false;
+
+        foreach (var pair in keyMap)
+        {
+            if (_metadataCache.TryRemove(pair.Key, out var meta))
+            {
+                _metadataCache[pair.Value] = meta;
+            }
+        }
+
+        // Loaded items keep their existing Thumbnail/FullImage; update their
+        // identity/media and both the UI-thread index and the thread-safe
+        // loaded-id mirror manually (CollectionChanged isn't raised because
+        // the instances and positions stay unchanged).
+        foreach (var item in Items)
+        {
+            var oldId = item.Id;
+            if (!IsUnderDirectory(item.Media.Path, oldDir)) continue;
+            var rewritten = RewriteDirectoryMedia(item.Media, oldDir, newDir);
+            var newId = rewritten.ToString();
+            _imageIndex.Remove(oldId);
+            _loadedItemIds.TryRemove(oldId, out _);
+            item.UpdateMedia(rewritten);
+            _imageIndex[newId] = item;
+            _loadedItemIds[newId] = 0;
+            if (oldId != newId && _metadataCache.TryRemove(oldId, out var meta))
+            {
+                _metadataCache[newId] = meta;
+            }
+        }
+        return true;
+    }
+
     private bool HasSourcesStrictlyUnder(string directory)
     {
         lock (_remainingLock)
@@ -2385,6 +2457,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
         modifiedItem.Thumbnail = null;
         modifiedItem.FullImage = null;
         modifiedItem.FullImageIsNative = false;
+        modifiedItem.FullImageDecodedMaxSize = null;
         await LoadThumbnailAsync(modifiedItem, token);
         if (token.IsCancellationRequested) return;
 
@@ -2400,10 +2473,58 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
 
         // Renamed directory (e.g. replacing a folder in Explorer, or moving a
         // folder out of the watched root): paths of all sources beneath it
-        // change, so resync the folder rather than leaving stale paths or
-        // treating the directory itself as a media file.
+        // change. When the new directory is still inside the watched root,
+        // rewrite the known source paths in place so loaded Items and the
+        // gallery's scroll position survive; only moved-out/in cases fall
+        // back to subtree removal / scan.
         if (Directory.Exists(info.Path) || HasSourcesStrictlyUnder(info.OldPath))
         {
+            var oldDir = Path.TrimEndingDirectorySeparator(info.OldPath);
+            var newDir = Path.TrimEndingDirectorySeparator(info.Path);
+            if (string.Equals(oldDir, newDir, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            var root = string.IsNullOrEmpty(FolderPath)
+                ? null
+                : Path.TrimEndingDirectorySeparator(FolderPath);
+            var newInsideRoot = Directory.Exists(newDir) &&
+                root is not null &&
+                IsUnderDirectory(newDir, root);
+            var hadOldSources = HasSourcesStrictlyUnder(oldDir);
+
+            if (newInsideRoot && hadOldSources && RewriteDirectorySources(oldDir, newDir))
+            {
+                UpdateStatus();
+                StartBackfill(token);
+                return;
+            }
+            if (hadOldSources)
+            {
+                HashSet<string> oldIds;
+                lock (_remainingLock)
+                {
+                    oldIds = _allSources
+                        .Where(m => IsUnderDirectory(m.Path, oldDir))
+                        .Select(m => m.ToString())
+                        .ToHashSet(StringComparer.Ordinal);
+                }
+                if (RemoveSourcesByIds(oldIds))
+                {
+                    UpdateStatus();
+                    ScheduleViewRebuild();
+                }
+                if (newInsideRoot)
+                {
+                    await AddDirectorySourcesAsync(newDir, token);
+                }
+                return;
+            }
+            if (newInsideRoot)
+            {
+                await AddDirectorySourcesAsync(newDir, token);
+                return;
+            }
             RequestWatcherRescan();
             return;
         }
@@ -2456,6 +2577,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
             renamedItem.Thumbnail = null;
             renamedItem.FullImage = null;
             renamedItem.FullImageIsNative = false;
+            renamedItem.FullImageDecodedMaxSize = null;
             await LoadThumbnailAsync(renamedItem, token);
             if (token.IsCancellationRequested) return;
         }
@@ -2563,6 +2685,7 @@ public partial class GalleryViewModel : ObservableObject, IDisposable
                         if (item.Media.Kind == MediaKind.Video)
                         {
                             item.FullImage = src;
+                            item.FullImageDecodedMaxSize = null;
                             if (item is VideoItem video)
                             {
                                 if (t.Duration is { } d)

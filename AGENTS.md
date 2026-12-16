@@ -213,8 +213,9 @@ RunScanAndBatchAsync ── ScanBatchSize/ScanBatchMs ── FlushScanBatch
 #### 性能与健壮性约定
 
 - **扫描元数据随行**：`DirectoryScanner` 把扫描时取得的 `(FileSize, ModifiedUtcTicks)` 写进 `MediaRef`（`HasCarriedMetadata`）；图库分页、排序与 `EnsureMetadataAsync` 优先复用它，仅缺失时才 stat。目录枚举有界并发 `MaxScanConcurrency = 4`，不要退回单线程或无限并发。
-- **Watcher**：`GalleryViewModel` 批处理事件；目录 Created 递归扫描子树、Deleted 按路径前缀删子树、Renamed 区分媒体文件与目录（目录重命名/移出走重扫）；`FileSystemWatcher.Error` 发 `WatchChangeType.Overflow` 触发全量重扫；忽略无关文件的 `Modified`。
-- **动图 WebP**：`AnimatedWebpDecoder` 保持 FFmpeg 上下文逐帧解码；`AnimatedWebpPlayer` 在 worker 解码并创建 `SoftwareBitmap`（UI 线程只 `SetBitmapAsync`），有界预取 4 帧并在预取到 EOF 时提前重开循环。禁止退回一次性解码全帧列表。
+- **Watcher**：`GalleryViewModel` 批处理事件；目录 Created 递归扫描子树、Deleted 按路径前缀删子树；目录 Renamed 若新目录仍在 watch root 内则按旧/新前缀原地改写 `_allSources`/`_remainingSources`/`_metadataCache`/loaded Items 的路径（保留 Items 与滚动位置），移出则移除旧子树，移入则扫描新子树；`FileSystemWatcher.Error` 发 `WatchChangeType.Overflow` 触发全量重扫；忽略无关文件的 `Modified`。
+- **动图 WebP**：`AnimatedWebpDecoder` 保持 FFmpeg 上下文逐帧解码；`AnimatedWebpPlayer` 在 worker 解码并创建 `SoftwareBitmap`（UI 线程只 `SetBitmapAsync`，之后立即 `Dispose` bitmap），预取受 `PrefetchFrames=4` 与 `MaxPrefetchBytes=24MB` 双上限约束（1080p 实际约 2 帧），预取到 EOF 时提前重开循环。禁止退回一次性解码全帧列表。
+- **查看器自适应解码**：`MediaItem.FullImageDecodedMaxSize` 记录封顶解码的 target max edge（native 为 null）；`ShouldReuseFullImageCache` 在 Fit 下只复用 native 或 decodedMax ≥ 新 target 的缓存。`ViewerView` 页面 `SizeChanged` 300 ms 防抖后调用 `RefreshFitDecodeForViewport` 放大重解码；1:1→Fit 时若缓存过大则 `forceReload` 重解码并在下一 dispatcher tick 非紧凑强制 GC 回收旧 native SoftwareBitmap；`GalleryMetrics.ThumbMaxEdge=768` 不变。
 - **归档读取**：`.zip` 走 `ZipFile`；`.tar` / `.rar` / `.7z` 优先 `ArchiveFactory.OpenArchive` 随机访问，失败（如 solid RAR）自动回退 `ReaderFactory` 流式；`.tar.gz` 等压缩 tar 保持流式。支持格式变化同步 `README.md` 与 `ArchiveHelperTests`。
 - **非 MP4 容器播放**：`.mkv` / `.mov` / `.avi` 先尝试 Media Foundation 直读（松散文件零临时写盘；Win11 实测 H.264 MKV/MOV/AVI 可播放/Seek）；`MediaFailed` 时由 `ViewerViewModel` 异步回退 `RemuxPlaybackFileAsync`，完成后 `MediaOpened` 清除回退标记（之后失败按普通播放错误处理）。松散文件 remux 结果进会话缓存，重播优先复用。
 - **归档视频解压缓存**：`VideoMetadataService` 内的 archive-entry temp cache（与 `VideoFrameExtractor.ExtractFromFileAsync` 配合）按 `MediaRef` + 归档 `(size, mtime)` 缓存一份解压文件，metadata / thumbnail / playback 共用，引用租约 + 4 条 / 4 GB LRU；`ReleasePlaybackFilePath` 对缓存解压路径只释放租约，不立即删除；退出 `Dispose` 清理。

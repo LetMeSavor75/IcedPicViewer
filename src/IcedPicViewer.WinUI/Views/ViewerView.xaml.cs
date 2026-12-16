@@ -176,6 +176,7 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
     // ----------------------------------------------------------------
     private bool _isEdgeNavVisible;
     private DispatcherQueueTimer? _edgeNavHideTimer;
+    private DispatcherQueueTimer? _fitDecodeResizeTimer;
 
     // Last known pointer context, for reveals that are not pointer events
     // themselves (an item finishing its load). Mouse activity inside the
@@ -986,6 +987,7 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        SizeChanged += OnViewerPageSizeChanged;
         ViewModel.DisplayImageChanged += OnDisplayImageChanged;
         ViewModel.NavigatePreviousCommand.NotifyCanExecuteChanged();
         ViewModel.NavigateNextCommand.NotifyCanExecuteChanged();
@@ -1018,6 +1020,8 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        SizeChanged -= OnViewerPageSizeChanged;
+        StopFitDecodeResizeTimer();
         ViewModel.DisplayImageChanged -= OnDisplayImageChanged;
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         if (App.MainWindow is not null)
@@ -1056,6 +1060,38 @@ public sealed partial class ViewerView : Page, System.ComponentModel.INotifyProp
         // boundary notifications ride on ViewModel.PropertyChanged, which was
         // dropped at the top of this method.)
         StopEdgeNavHideTimer();
+    }
+
+    private void OnViewerPageSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (ViewModel is null || !ViewModel.IsFitMode) return;
+        if (_fitDecodeResizeTimer is null)
+        {
+            var timer = DispatcherQueue.CreateTimer();
+            timer.IsRepeating = false;
+            timer.Tick += OnFitDecodeResizeTick;
+            _fitDecodeResizeTimer = timer;
+        }
+        _fitDecodeResizeTimer.Stop();
+        _fitDecodeResizeTimer.Interval = TimeSpan.FromMilliseconds(300);
+        _fitDecodeResizeTimer.Start();
+    }
+
+    private void OnFitDecodeResizeTick(DispatcherQueueTimer sender, object args)
+    {
+        _fitDecodeResizeTimer?.Stop();
+        if (ViewModel is { IsFitMode: true } vm)
+        {
+            vm.RefreshFitDecodeForViewport();
+        }
+    }
+
+    private void StopFitDecodeResizeTimer()
+    {
+        if (_fitDecodeResizeTimer is null) return;
+        _fitDecodeResizeTimer.Stop();
+        _fitDecodeResizeTimer.Tick -= OnFitDecodeResizeTick;
+        _fitDecodeResizeTimer = null;
     }
 
     private void OnDisplayImageChanged(object? sender, EventArgs e)

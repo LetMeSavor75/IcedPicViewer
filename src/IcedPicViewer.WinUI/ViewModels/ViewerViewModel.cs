@@ -675,11 +675,27 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         }
         else if (value)
         {
-            // Entering Fit: abort any pending full-res upgrade (keep whatever is currently displayed;
-            // a full-res bitmap is acceptable inside Viewbox).
+            // Entering Fit: abort any pending full-res upgrade. A native-size
+            // bitmap cached by 1:1 is much larger than the Viewbox needs, so
+            // reload a Fit-capped decode for still images; if the window grew
+            // while the cache was capped, refresh that instead.
             _fullResCts?.Cancel();
             _fullResCts?.Dispose();
             _fullResCts = null;
+
+            if (SelectedItem is { } fitItem &&
+                IsResizableStillImage(fitItem.Media))
+            {
+                var fitTarget = ComputeFitDecodeMaxSize();
+                var oversized = IsImageCacheOversizedForFit(fitItem, fitTarget);
+                var undersized = fitItem.FullImage != null &&
+                                 !ShouldReuseFullImageCache(fitItem, fitTarget);
+                if (oversized || undersized)
+                {
+                    ResetLoadCts();
+                    _ = LoadFullAsync(fitItem, fitTarget, _loadCts!.Token, forceReload: oversized);
+                }
+            }
         }
 
         // Persist (same write-back pattern as the slideshow preferences).
@@ -696,7 +712,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
             if (result is { } loaded)
             {
-                SetViewerCachedImage(item, loaded);
+                SetViewerCachedImage(item, loaded, targetMaxSize: null);
                 if (ReferenceEquals(SelectedItem, item))
                 {
                     DisplayImage = loaded.Source;
@@ -2127,7 +2143,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         SchedulePreload();
     }
 
-    private async Task LoadFullAsync(MediaItem item, int? targetMaxSize, CancellationToken ct)
+    private async Task LoadFullAsync(
+        MediaItem item, int? targetMaxSize, CancellationToken ct, bool forceReload = false)
     {
         if (ct.IsCancellationRequested) return;
 
@@ -2136,7 +2153,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         // item turns out to be an animated WebP).
         StopWebpAnimation();
 
-        if (item.FullImage != null && ShouldReuseFullImageCache(item, targetMaxSize))
+        if (!forceReload && item.FullImage != null && ShouldReuseFullImageCache(item, targetMaxSize))
         {
             DisplayImage = item.FullImage;
             TrimViewerCachedImages();
@@ -2156,10 +2173,21 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
 
             if (result is { } loaded)
             {
-                SetViewerCachedImage(item, loaded);
+                SetViewerCachedImage(item, loaded, targetMaxSize);
                 if (ReferenceEquals(SelectedItem, item))
                 {
                     DisplayImage = loaded.Source;
+                    if (forceReload)
+                    {
+                        // A Fit downgrade just replaced a multi-megapixel
+                        // native SoftwareBitmapSource. Its native pixels are
+                        // released when the completed 1:1 load's state
+                        // machine is collected; a non-compacting collection on
+                        // the next dispatcher turn makes that prompt (the
+                        // toggle is a rare, user-initiated action).
+                        _dispatcher.TryEnqueue(() =>
+                            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false));
+                    }
                     await StartWebpAnimationAsync(item, ct);
                 }
             }
@@ -2207,15 +2235,57 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         return FitDecodeFallbackEdge;
     }
 
-    private void SetViewerCachedImage(MediaItem item, FullImageLoadResult loaded)
+    private void SetViewerCachedImage(MediaItem item, FullImageLoadResult loaded, int? targetMaxSize)
     {
         item.FullImage = loaded.Source;
         item.FullImageIsNative = loaded.IsNativeSize;
+        item.FullImageDecodedMaxSize = loaded.IsNativeSize ? null : targetMaxSize;
         if (!item.IsVideo)
         {
             _viewerCachedItems.Add(item);
             TrimViewerCachedImages();
         }
+    }
+
+    private static bool IsResizableStillImage(MediaRef media)
+    {
+        var name = media.IsInArchive ? media.ArchiveEntry ?? string.Empty : media.Path;
+        var ext = Path.GetExtension(name);
+        return ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ico", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".heic", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".avif", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsImageCacheOversizedForFit(MediaItem item, int fitTarget)
+    {
+        if (item.FullImage is null) return false;
+        var sourceLongest = Math.Max(item.OriginalWidth, item.OriginalHeight);
+        if (sourceLongest > 0 && sourceLongest <= fitTarget) return false;
+        if (item.FullImageIsNative) return sourceLongest > fitTarget;
+        return item.FullImageDecodedMaxSize is { } decoded && decoded > fitTarget;
+    }
+
+    /// <summary>
+    /// Called (debounced) when the viewer page changes size. In Fit mode a
+    /// larger viewport can need a higher-resolution decode than the one
+    /// already cached; smaller viewports keep the existing bitmap (it only
+    /// downscales in the Viewbox and stays sharp if the user grows it again).
+    /// </summary>
+    public void RefreshFitDecodeForViewport()
+    {
+        if (_disposed || !IsFitMode || IsLoading || _loadCts is null) return;
+        if (SelectedItem is not { } item || item.IsVideo) return;
+        if (!IsResizableStillImage(item.Media) || item.FullImage is null) return;
+
+        var target = ComputeFitDecodeMaxSize();
+        if (ShouldReuseFullImageCache(item, target)) return;
+        _ = LoadFullAsync(item, target, _loadCts.Token);
     }
 
     /// <summary>
@@ -2249,6 +2319,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
             _viewerCachedItems.Remove(item);
             item.FullImage = null;
             item.FullImageIsNative = false;
+            item.FullImageDecodedMaxSize = null;
         }
     }
 
@@ -2258,6 +2329,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         {
             item.FullImage = null;
             item.FullImageIsNative = false;
+            item.FullImageDecodedMaxSize = null;
         }
         _viewerCachedItems.Clear();
     }
@@ -2265,8 +2337,15 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
     private static bool ShouldReuseFullImageCache(MediaItem item, int? targetMaxSize)
     {
         if (item.Media.Kind == MediaKind.Video) return true; // Videos reuse the FFmpeg-extracted poster frame (set in gallery); BitmapDecoder path does not work on video files.
-        // For Fit (capped request) we happily reuse even a larger (full-res) cache.
-        if (targetMaxSize.HasValue) return true;
+        // For Fit (capped request) reuse a native decode or any capped decode
+        // that is at least as large as the new cap. A smaller cached cap is
+        // re-decoded so growing the window / entering fullscreen stays sharp.
+        if (targetMaxSize.HasValue)
+        {
+            if (item.FullImageIsNative) return true;
+            return item.FullImageDecodedMaxSize is { } decoded &&
+                   decoded >= targetMaxSize.Value;
+        }
         // For 1:1 (native request) only reuse a decode that already ran at
         // the source's native size (uncapped load, or a capped load whose
         // source fit the cap — the loader reports which).
@@ -2332,7 +2411,8 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
         if (ct.IsCancellationRequested || item.FullImage != null) return;
         try
         {
-            var result = await _imageLoader.LoadFullAsync(item.Media, ComputeFitDecodeMaxSize(), ct);
+            var preloadTarget = ComputeFitDecodeMaxSize();
+            var result = await _imageLoader.LoadFullAsync(item.Media, preloadTarget, ct);
             if (!ct.IsCancellationRequested && result is { } loaded)
             {
                 // Do not overwrite a native-size decode that landed while
@@ -2342,7 +2422,7 @@ public partial class ViewerViewModel : ObservableObject, IDisposable
                 {
                     return;
                 }
-                SetViewerCachedImage(item, loaded);
+                SetViewerCachedImage(item, loaded, preloadTarget);
             }
         }
         catch (OperationCanceledException)

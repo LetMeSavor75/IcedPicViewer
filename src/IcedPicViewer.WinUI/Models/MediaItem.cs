@@ -60,12 +60,20 @@ public abstract partial class MediaItem : ObservableObject, IMediaEntry
 
     /// <summary>
     /// True when <see cref="FullImage"/> was decoded at the source's native
-    /// pixel size — either an uncapped (1:1) load or a capped load whose
+    /// pixel size - either an uncapped (1:1) load or a capped load whose
     /// source already fit the cap. Written by the viewer's load paths, read
     /// by the 1:1 cache-reuse check and the preload overwrite guard (WinUI 3
     /// image sources expose no usable pixel size for this).
     /// </summary>
     public bool FullImageIsNative { get; set; }
+
+    /// <summary>
+    /// Max-edge cap of the decode that produced <see cref="FullImage"/>
+    /// when <see cref="FullImageIsNative"/> is false; null for native or
+    /// uncapped decodes. Lets the viewer tell a Fit decode made for a small
+    /// window from one large enough for the current viewport.
+    /// </summary>
+    public int? FullImageDecodedMaxSize { get; set; }
 
     // True while the thumbnail is being decoded on a worker thread. The
     // gallery template overlays a ProgressRing on top of the empty Image
