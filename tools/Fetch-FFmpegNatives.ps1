@@ -107,7 +107,20 @@ if ($missing.Count -gt 0) {
 }
 
 Write-Host "Copying from $($libDir.FullName) → $dest"
-Get-ChildItem $libDir.FullName -File | Copy-Item -Destination $dest -Force
+# Copy all shared DLLs (some, like avdevice, are imported by ffmpeg.exe even
+# if the app does not bind them directly) plus ffmpeg.exe (used by tests to
+# synthesize clips). ffplay.exe / ffprobe.exe are unused and add ~24 MB to
+# every fresh fetch / native checkout.
+if (-not (Get-ChildItem $libDir.FullName -File | Where-Object { $_.Name -ieq 'ffmpeg.exe' } | Select-Object -First 1)) {
+    throw "ffmpeg.exe not found in archive bin/ (tests need it to synthesize clips)."
+}
+$filesToCopy = @(Get-ChildItem $libDir.FullName -File | Where-Object {
+    $_.Extension -ieq '.dll' -or $_.Name -ieq 'ffmpeg.exe'
+})
+if ($filesToCopy.Count -lt ($expected.Count + 1)) {
+    throw "Expected at least $($expected.Count) FFmpeg DLLs plus ffmpeg.exe, found only $($filesToCopy.Count) matching file(s)."
+}
+$filesToCopy | Copy-Item -Destination $dest -Force
 
 # Write stamp
 @(
