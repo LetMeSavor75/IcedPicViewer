@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.31.0 (2026-12-16)
+
+**主题：MKV / MOV / AVI 直读优先、归档视频解压缓存**
+
+- **非 MP4 容器直读优先**：实测 Win11（YFV1）Media Foundation 可直接播放 H.264 MKV / MOV / AVI（打开、播放、Seek 正常）。`ViewerViewModel` 对 `.mkv` / `.mov` / `.avi` 先走 `GetPlaybackFilePathAsync(remuxIfNeeded: false)` 直接交给 MF，松散文件不再产生临时 MP4；直读触发 `MediaFailed` 时异步释放失败播放器并调用 `RemuxPlaybackFileAsync` 回退 remux，remux 仍失败再走 LibVLC/错误提示；`MediaOpened` 后清除回退标记，后续播放中错误按普通播放错误处理。松散文件 remux 结果继续进入会话 LRU 缓存（4 条 / 4 GB），重播优先复用。失败路径的 `MediaPlayer.Dispose` 移到后台线程。
+- **归档视频解压缓存**：`VideoMetadataService` 按 `MediaRef` + 归档 `(size, mtime)` 缓存归档条目解压临时文件，metadata / thumbnail / playback 共用同一份文件；引用租约保护使用中文件，4 条 / 4 GB LRU；`ReleasePlaybackFilePath` 对缓存解压路径只释放租约，退出 `Dispose` 清理。Core `VideoFrameExtractor` 新增 `ExtractFromFileAsync` 供 WinUI 从已解压文件抽帧，补充对应 Core 测试。
+- **验证**：Win11 实机验证松散 H.264 MKV / MOV / AVI 直读零临时写盘；归档 MKV 从缩略图到播放、返回重播全程复用同一份 `.mkv` 且无 `.mp4` 二次写入，退出清理；FLV 内容伪装 `.mkv` 触发 `SourceNotSupported` 后自动 remux 播放、重播复用缓存、退出清理；Release solution 构建 0/0、Debug 构建 0/0、Core 测试 219/219。
+
 ## v0.30.0 (2026-12-15)
 
 **主题：扫描并发与元数据随行、7z/RAR 归档补完与 CI**
